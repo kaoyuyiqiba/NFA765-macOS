@@ -1,0 +1,5 @@
+version=1 samples=512 decoderSamples=512 bitrate=400000 memory=9848
+frame 0 len=524 header=22 0c 82 4c 01 02 02 02 92 24 49 92 49 92 24 49 
+frame 1 len=920 header=23 98 c3 4c 05 05 20 20 81 ff 0f 82 02 41 10 04 
+frame 2 len=648 header=33 88 c2 4c 03 03 38 38 fc ff ff ff a1 5d 86 c8 
+frames=2000 bytes=1110140 min=344 max=920 bitrate=382477.9 bestSNR=45.67 dB delay=0 gain=0.9988418

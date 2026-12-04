@@ -1,0 +1,6 @@
+build/
+build-sanitized/
+__pycache__/
+*.pyc
+.DS_Store
+codec-preference.json

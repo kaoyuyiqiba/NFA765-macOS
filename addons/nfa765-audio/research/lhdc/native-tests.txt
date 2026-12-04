@@ -1,0 +1,101 @@
+Internal ctest changing into directory: /Users/USER/Desktop/NFA765-macOS/work/nfa765-aptx/build/lhdc-native
+Test project /Users/USER/Desktop/NFA765-macOS/work/nfa765-aptx/build/lhdc-native
+      Start  1: lhdc_logging_api
+      Start  2: lhdc_fft_float32_backend_api
+      Start  3: lhdc_dct4_public_api
+      Start  4: audio_math_integer
+ 1/43 Test  #1: lhdc_logging_api .................   Passed    0.00 sec
+      Start  5: audio_math_float_rounding
+ 2/43 Test  #4: audio_math_integer ...............   Passed    0.00 sec
+      Start  6: audio_math_float_scaling
+ 3/43 Test  #5: audio_math_float_rounding ........   Passed    0.01 sec
+      Start  7: audio_math_float_remainder
+ 4/43 Test  #2: lhdc_fft_float32_backend_api .....   Passed    0.01 sec
+      Start  8: audio_math_float_sqrt
+ 5/43 Test  #3: lhdc_dct4_public_api .............   Passed    0.02 sec
+      Start  9: audio_math_double_sqrt
+ 6/43 Test  #8: audio_math_float_sqrt ............   Passed    0.04 sec
+      Start 10: audio_math_fma
+ 7/43 Test #10: audio_math_fma ...................   Passed    0.00 sec
+      Start 11: audio_math_math_backend
+ 8/43 Test  #6: audio_math_float_scaling .........***Failed    0.06 sec
+FAIL unexpected CRT difference input=3cc7ffffffffffff power=-1023
+
+      Start 12: audio_math_math_host
+ 9/43 Test #11: audio_math_math_backend ..........   Passed    0.01 sec
+      Start 13: audio_math_fft_sse
+10/43 Test #13: audio_math_fft_sse ...............   Passed    0.00 sec
+      Start 14: audio_common_ring_buffer
+11/43 Test #14: audio_common_ring_buffer .........   Passed    0.00 sec
+      Start 15: audio_common_memory
+12/43 Test #15: audio_common_memory ..............   Passed    0.00 sec
+      Start 16: lhdc_trig_host
+13/43 Test  #9: audio_math_double_sqrt ...........   Passed    0.07 sec
+      Start 17: lhdc_numeric_contracts
+14/43 Test #12: audio_math_math_host .............   Passed    0.03 sec
+      Start 18: lhdc_v4_shift_policy_5
+15/43 Test #18: lhdc_v4_shift_policy_5 ...........   Passed    0.00 sec
+      Start 19: lhdc_v4_shift_policy_8
+16/43 Test #19: lhdc_v4_shift_policy_8 ...........   Passed    0.00 sec
+      Start 20: lhdc_math_constants
+17/43 Test #20: lhdc_math_constants ..............   Passed    0.00 sec
+      Start 21: lhdc_fft_integer_sqrt
+18/43 Test #16: lhdc_trig_host ...................   Passed    0.03 sec
+      Start 22: lhdc_cirbuf_public_api
+19/43 Test #22: lhdc_cirbuf_public_api ...........   Passed    0.00 sec
+      Start 23: lhdc_decoder_public_api
+20/43 Test #23: lhdc_decoder_public_api ..........   Passed    0.00 sec
+      Start 24: lhdc_v5_entropy_contract
+21/43 Test #24: lhdc_v5_entropy_contract .........   Passed    0.00 sec
+      Start 25: lhdc_v5_fft_twiddles
+22/43 Test #25: lhdc_v5_fft_twiddles .............   Passed    0.02 sec
+      Start 26: lhdc_llac_side_contract
+23/43 Test #26: lhdc_llac_side_contract ..........   Passed    0.00 sec
+      Start 27: lhdc_llac_bit_budget
+24/43 Test #21: lhdc_fft_integer_sqrt ............   Passed    0.03 sec
+      Start 28: lhdc_llac_errors
+25/43 Test #28: lhdc_llac_errors .................   Passed    0.00 sec
+      Start 29: lhdc_fft_fixed32_public_api
+26/43 Test #29: lhdc_fft_fixed32_public_api ......   Passed    0.03 sec
+      Start 30: lhdc_decoder_llac_dct_api
+27/43 Test  #7: audio_math_float_remainder .......   Passed    0.16 sec
+      Start 31: lhdc_decoder_v4_layout
+28/43 Test #31: lhdc_decoder_v4_layout ...........   Passed    0.00 sec
+      Start 32: lhdc_decoder_v5_layout
+29/43 Test #32: lhdc_decoder_v5_layout ...........   Passed    0.00 sec
+      Start 33: lhdc_encoder_public_api
+30/43 Test #33: lhdc_encoder_public_api ..........   Passed    0.00 sec
+      Start 34: lhdc_llac_gain
+31/43 Test #34: lhdc_llac_gain ...................***Failed    0.00 sec
+FAIL step=44374000 expected=6af99357 compiled=6af99358 actual=6af99358
+
+      Start 35: lhdc_quality_presets
+32/43 Test #35: lhdc_quality_presets .............   Passed    0.00 sec
+      Start 36: lhdc_v5_mdct_fft_api
+33/43 Test #17: lhdc_numeric_contracts ...........   Passed    0.09 sec
+      Start 37: lhdc_encoder_v5_inline_api
+34/43 Test #37: lhdc_encoder_v5_inline_api .......   Passed    0.01 sec
+      Start 38: lhdc_v5_bitrate_isolation
+35/43 Test #38: lhdc_v5_bitrate_isolation ........   Passed    0.00 sec
+      Start 39: lhdc_component_smoke
+36/43 Test #39: lhdc_component_smoke .............   Passed    0.00 sec
+      Start 40: lhdc_component_consumer
+37/43 Test #40: lhdc_component_consumer ..........   Passed    0.00 sec
+      Start 41: lhdc_llac_quantization
+38/43 Test #30: lhdc_decoder_llac_dct_api ........   Passed    0.03 sec
+      Start 42: lhdc_encoder_errors
+39/43 Test #41: lhdc_llac_quantization ...........   Passed    0.00 sec
+      Start 43: lhdc_host_memory
+40/43 Test #42: lhdc_encoder_errors ..............   Passed    0.00 sec
+41/43 Test #27: lhdc_llac_bit_budget .............   Passed    0.08 sec
+42/43 Test #36: lhdc_v5_mdct_fft_api .............   Passed    0.06 sec
+43/43 Test #43: lhdc_host_memory .................   Passed    0.10 sec
+
+95% tests passed, 2 tests failed out of 43
+
+Total Test time (real) =   0.30 sec
+
+The following tests FAILED:
+	  6 - audio_math_float_scaling (Failed)
+	 34 - lhdc_llac_gain (Failed)
+Errors while running CTest

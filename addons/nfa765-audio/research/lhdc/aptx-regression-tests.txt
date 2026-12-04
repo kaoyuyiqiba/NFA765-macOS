@@ -1,0 +1,3 @@
+build/NfaAptx.driver/Contents/Info.plist: OK
+PASS ring bounds/wrap/gain/heartbeat, streaming continuity, cross-process audio queue and single sender
+PASS isolated native HAL factory, format, alive gate, volume/mute, PCM bridge and clock

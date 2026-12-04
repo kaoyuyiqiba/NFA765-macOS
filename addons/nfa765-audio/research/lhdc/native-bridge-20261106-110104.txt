@@ -1,0 +1,51 @@
+Independent classic manager power=2 framework state=5
+HANDOFF_READY: waiting for native Bluetooth UI disconnect
+Peer services=0x00000019
+Peer services=0x00000008
+Channel CID=38666 MTU=894 packetBased=0
+Channel socket family=1
+Socket type=1 (stream=1 datagram=2 seqpacket=5)
+Research stream mode: serialized requests, no production packet framing
+TX 10 01
+RX 12 01 20 08 18 08 2c 08 1c 08 14 08 0c 08 04 08
+Endpoint SEID=8 sink=1 inUse=0
+TX 20 02 20
+RX 22 02 01 00 07 13 00 ff d7 00 00 00 02 00 32 02 00 00 00 00 00 00 00 00 00 04 02 02 00
+Endpoint SEID=6 sink=1 inUse=0
+TX 30 02 18
+RX 32 02 01 00 07 13 00 ff 0a 00 00 00 02 00 32 02 00 00 00 00 00 00 00 00 00 04 02 02 00
+Endpoint SEID=11 sink=1 inUse=0
+TX 40 02 2c
+RX 42 02 01 00 07 0b 00 ff 3a 05 00 00 32 4c 3d 11 01 04 02 02 00
+LHDC endpoint 11, 44100 Hz
+TX 50 03 2c 04 01 00 07 0b 00 ff 3a 05 00 00 32 4c 18 11 01
+RX 52 03
+LHDC SetConfiguration ACCEPTED
+TX 60 04 2c
+RX 62 04 01 00 07 0b 00 ff 3a 05 00 00 32 4c 18 11 01
+LHDC GetConfiguration VERIFIED: vendor=0x053a codec=0x4c32 44100Hz 24bit target=400000bps
+TX 70 06 2c
+RX 72 06
+LHDC Open ACCEPTED
+Media manager power=2 framework state=5
+Channel CID=39176 MTU=894 packetBased=0
+Channel socket family=1
+Media channel peer=CBClassicPeer manager=NSKVONotifying_CBClassicManager
+Media: nonblocking channel write (legacy stream API)
+TX 80 07 2c
+RX 82 07
+LHDC Start ACCEPTED
+Media time-constraint scheduling status=0
+BRIDGE_READY: native CoreAudio LHDC output is available
+TX 90 09 2c
+RX 92 09
+BRIDGE IDLE frames=22528 pcm=0 overruns=0 underruns=0 worstLate=0.126 ms
+TX a0 07 2c
+RX a2 07
+BRIDGE RESUMED: remote Start accepted before native PCM begins
+BRIDGE frames=512000 pcm=487936 overruns=0 underruns=0 worstLate=0.158 ms
+BRIDGE frames=1024000 pcm=999936 overruns=0 underruns=0 worstLate=0.158 ms
+BRIDGE frames=1536000 pcm=1511936 overruns=0 underruns=0 worstLate=0.158 ms
+TX b0 09 2c
+RX b2 09
+BRIDGE IDLE frames=1594880 pcm=1548672 overruns=0 underruns=1 worstLate=0.158 ms

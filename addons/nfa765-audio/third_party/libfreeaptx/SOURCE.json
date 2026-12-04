@@ -1,0 +1,11 @@
+{
+  "repository": "https://github.com/regularhunter/libfreeaptx",
+  "commit": "476e2d56b0374c643c50bc37ab5cfee3012e2144",
+  "license": "LGPL-2.1-or-later",
+  "files": {
+    "freeaptx.c": "89a63c7ab10310775263f41555e085fd8e9ff3ce4c7fd14760f5c0dc94cc56c3",
+    "README": "523cc1c46fed6788f192e70075b55a3b4846a46f93c4bc54d246427e2bf3f086",
+    "COPYING": "dc626520dcd53a22f727af3ee42c770e56c97a64fe3adb063799d8ab032fe551",
+    "freeaptx.h": "d1847494b914fd0ffca65dca56fcdc4414231c1e061bd4e3aa7590d385025651"
+  }
+}

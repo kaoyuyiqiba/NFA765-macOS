@@ -1,0 +1,27 @@
+LHDC capabilities, readback, RTP fragmentation/reassembly, sequence wrap and timestamps passed
+version=1 samples=512 decoderSamples=512 bitrate=400000 memory=9848
+frame 0 len=860 header=a7 5c 83 4c 82 86 18 18 00 00 00 00 05 01 93 8b 
+frame 1 len=712 header=96 c8 82 4c 82 85 30 30 00 97 58 00 52 00 65 57 
+frame 2 len=632 header=75 78 82 4c 02 04 48 48 00 80 0a 00 f0 03 50 0d 
+frames=200 bytes=114416 min=556 max=860 bitrate=394198.9 bestSNR=63.70 dB delay=0 gain=0.9995682
+version=2 samples=256 decoderSamples=256 bitrate=400000 memory=9848
+frame 0 len=276 header=f6 14 81 4c 8c 82 40 40 18 d5 59 30 97 1d cc f8 
+frame 1 len=272 header=f6 10 81 4c 6b 82 40 40 71 d3 4f 1e 14 f8 2a 1e 
+frame 2 len=272 header=f6 10 81 4c 8c 81 38 38 01 d7 fc 2f 7e 20 3f f5 
+frames=200 bytes=53820 min=236 max=288 bitrate=370853.4 bestSNR=73.17 dB delay=0 gain=0.9998463
+version=3 samples=256 decoderSamples=256 bitrate=400000 memory=9848
+frame 0 len=276 header=f6 14 81 4c 8c 82 40 40 18 d5 59 30 97 1d cc f8 
+frame 1 len=272 header=f6 10 81 4c 6b 82 40 40 71 d3 4f 1e 14 f8 2a 1e 
+frame 2 len=272 header=f6 10 81 4c 8c 81 38 38 01 d7 fc 2f 7e 20 3f f5 
+frames=200 bytes=53820 min=236 max=288 bitrate=370853.4 bestSNR=73.17 dB delay=0 gain=0.9998463
+version=1 samples=512 decoderSamples=512 bitrate=400000 memory=9848
+frame 0 len=524 header=22 0c 82 4c 01 02 02 02 92 24 49 92 49 92 24 49 
+frame 1 len=920 header=23 98 c3 4c 05 05 20 20 81 ff 0f 82 02 41 10 04 
+frame 2 len=648 header=33 88 c2 4c 03 03 38 38 fc ff ff ff a1 5d 86 c8 
+frames=2000 bytes=1110140 min=344 max=920 bitrate=382477.9 bestSNR=45.67 dB delay=0 gain=0.9988418
+PASS isolated native HAL factory, format, alive gate, volume/mute, PCM bridge and clock
+......
+----------------------------------------------------------------------
+Ran 6 tests in 0.011s
+
+OK

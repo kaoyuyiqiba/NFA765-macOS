@@ -1,0 +1,65 @@
+{
+  "version": "0.2.0-experimental",
+  "baseVersion": "0.5",
+  "aptxHalVersion": "0.1.1",
+  "lhdcHalVersion": "0.2.0",
+  "created": "2026-11-06T11:04:56.067183",
+  "currentStatus": {
+    "state": "ready",
+    "updated": "2026-11-06T11:01:55.408714",
+    "pid": 18197,
+    "codec": "LHDC V2",
+    "rate": 44100,
+    "helper_pid": 18577,
+    "configuration_verified": true,
+    "bits": 24,
+    "bitrate_target": 400000
+  },
+  "outputStatus": "自动服务：已加载，登录后自动启动\nLHDC V2 会话已建立\n当前默认输出：LHDC V2，44.1 kHz / 24 位立体声，目标 400 kbps（可变码率）\n",
+  "confirmedByUser": "听到了，播放正常",
+  "confirmedTest": "First approximately 25 seconds of real music through native IE 80S BT · LHDC output",
+  "negotiation": {
+    "remoteSeid": 11,
+    "vendor": "0x053a",
+    "codec": "0x4c32",
+    "capabilities": "3d1101",
+    "configuration": "181101",
+    "rate": 44100,
+    "bits": 24,
+    "bitrateTarget": 400000,
+    "variableBitrate": true,
+    "readbackVerified": true
+  },
+  "automatedTests": [
+    "LHDC capabilities/configuration/readback, RTP fragmentation/reassembly and sequence/timestamp wrap",
+    "LHDC protocol ASan/UBSan",
+    "Three legacy encoder/decoder tone roundtrips",
+    "LHDC V2 music roundtrip, 2000 blocks / 23.22 seconds: SNR 45.67 dB, mean 382477.9 bps, gain 0.9988418",
+    "Entire selected LHDC encoder and decoder rebuilt and music exercised with ASan/UBSan",
+    "Isolated LHDC HAL identity, lifecycle, format, volume/mute, PCM and clock",
+    "Six supervisor preference/offline gating/backoff tests",
+    "Existing aptX HAL and shared-memory regression tests"
+  ],
+  "liveTests": [
+    "Native LHDC default selected, real music playback subjectively confirmed",
+    "Pause then 90 seconds music: no continuous-stage underruns, zero overruns, worst late 0.582 ms",
+    "SIGKILL transport helper -> automatic LHDC recovery and native default selected in 56.851 seconds",
+    "After recovery, 35 seconds music: zero continuous-stage underruns, zero overruns, worst late 0.158 ms",
+    "Root LHDC bridge boot initializer installed and run exited 0"
+  ],
+  "knownLimitations": [
+    "Actual reboot, sleep/wake and long-term stability untested",
+    "Legacy SOCK_STREAM does not yet guarantee arbitrary AVDTP/media packet boundaries",
+    "Only this LHDC V2 headset tested; no claim of V3/V4/V5 endpoint support",
+    "Original upstream CTest: 41/43 pass; extreme underflow and unused LLAC powf rounding tests differ on macOS",
+    "Broadband random-noise diagnostic: 16.38 dB SNR, below provisional 18 dB threshold, exit 6; no sanitizer finding"
+  ],
+  "runtimeBackup": "/Library/Application Support/NFA765 aptX/backups/lhdc-20261106-105737",
+  "wrapperDesignatedRequirement": "cdhash 9f0bef7654f258f5b05f0e6bb6069a7189f2df82",
+  "hashes": {
+    "/Applications/NFA765 aptX Auto.app/Contents/MacOS/NfaAptxAuto": "ad7666fae85d8507a628e6b43975969eaf0cd34b152b6f352302dfd36293dd38",
+    "/Library/Audio/Plug-Ins/HAL/NfaAptx.driver/Contents/MacOS/NfaAptx": "fc194fa18fdd3ad8d7437ab04bebfa5fd3803280bd8875b9f0de2f9070ae81eb",
+    "/Library/Audio/Plug-Ins/HAL/NfaLhdc.driver/Contents/MacOS/NfaLhdc": "433c842d8f4945338727fd9ca1355fed8affc3802c1d663c511e4a3145e2d8a6",
+    "/Library/Application Support/NFA765 aptX/runtime/build/lhdc_channel_probe": "69e342ce5006a280ea2322e87be789ff8212b884c5691b65e5f161ea2f40cf6b"
+  }
+}
