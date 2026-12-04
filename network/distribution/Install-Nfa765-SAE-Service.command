@@ -8,7 +8,7 @@ python3 - "$package_dir" <<'PY'
 import sys,json,hashlib
 from pathlib import Path
 p=Path(sys.argv[1]);m=json.loads((p/'MANIFEST.json').read_text())
-assert m['version']=='0.7.6'
+assert m['version']=='0.8.0'
 assert hashlib.sha256((p/'Tools/nfa-authd').read_bytes()).hexdigest()==m['service_binary_sha256']
 PY
 helper=/Library/PrivilegedHelperTools/org.nfa765.nfa-authd

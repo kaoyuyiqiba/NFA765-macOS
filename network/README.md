@@ -1,8 +1,7 @@
-# Historical 0.7.6 Development Notes
+# 0.7.6 历史开发记录
 
-For the current 0.8.0 source, build steps and validation limits, see
-[the repository README](../README.md). The version-specific notes below are
-historical and are not current installation instructions.
+当前0.8.0源码、系统要求、编译方法与验证边界见[仓库中文首页](../README.md)。
+下文是历史版本记录，不能作为当前版本安装说明。
 
 0.7.5 的 panic 已由匹配 UUID 的 dSYM 定位至 ieee80211_addba_request，故障指令读取 ic+0x2469，RDI=0，与 CR2=0x2469 完全吻合。6 GHz SAE 直接复用初始 BSS，绕过 setup_node/node_copy，ni_ic 未初始化；新启用的HE TX BA定时器访问空指针。本版在初始BSS建立和SAE新会话边界绑定接口，并阻止失效/未授权/断线节点的聚合请求回调。
 

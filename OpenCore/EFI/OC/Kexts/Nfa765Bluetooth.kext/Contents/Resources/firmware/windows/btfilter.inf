@@ -1,0 +1,377 @@
+; Copyright (c) 2013 Qualcomm Technologies, Inc.
+; All Rights Reserved.
+; Qualcomm Technologies Proprietary and Confidential.
+
+
+[Version]
+Signature          = "$Windows NT$"
+Provider           = %ProviderName%
+Class              = Bluetooth
+CLASSGUID          = {e0cbf06c-cd8b-4647-bb8a-263b43f0f974};
+DriverVer = 03/20/2025,2.0.0.1292
+CatalogFile.NT     = btfilter.cat
+PnpLockdown        = 1
+
+[DestinationDirs]
+Btfilter.Files     = 12
+
+
+[ControlFlags]
+ExcludeFromSelect = *
+
+[SourceDisksNames]
+1 = %SourceDisk%,,1
+
+[SourceDisksFiles]
+btfilter.sys = 1,,
+AthrBT_0x00130200.dfu = 1,,
+ramps_0x00130200.dfu = 1,,
+ramps_0x00130200_0104.dfu = 1,,
+ramps_0x00130200_0105.dfu = 1,,
+ramps_0x00130200_0106.dfu = 1,,
+ramps_0x00130200_0109.dfu = 1,,
+
+AthrBT_0x00130201.dfu = 1,,
+ramps_0x00130201.dfu = 1,,
+ramps_0x00130201_010a.dfu = 1,,
+ramps_0x00130201_010b.dfu = 1,,
+ramps_0x00130201_030a.dfu = 1,,
+ramps_0x00130201_gf.dfu = 1,,
+ramps_0x00130201_gf_010a.dfu = 1,,
+ramps_0x00130201_gf_010b.dfu = 1,,
+ramps_0x00130201_gf_030a.dfu = 1,,
+
+ramps_0x00130201_LEHP.dfu = 1,,
+ramps_0x00130201_010a_LEHP.dfu = 1,,
+ramps_0x00130201_010b_LEHP.dfu = 1,,
+ramps_0x00130201_gf_LEHP.dfu = 1,,
+ramps_0x00130201_gf_010a_LEHP.dfu = 1,,
+ramps_0x00130201_gf_010b_LEHP.dfu = 1,,
+
+[Manufacturer]
+%ManufacturerName% = QCABT,NTamd64
+
+[QCABT.NTamd64]
+%VID_0CF3&PID_E600% = QCABTUSBBORDID, USB\VID_0CF3&PID_E600
+%VID_2C7C&PID_0137% = QCABTUSBBORDID, USB\VID_2C7C&PID_0137
+%VID_10AB&PID_9108% = QCABTUSBSWIFTPAIRA2DPLEA, USB\VID_10AB&PID_9108
+%VID_10AB&PID_9109% = QCABTUSBSWIFTPAIRA2DP, USB\VID_10AB&PID_9109
+%VID_10AB&PID_9208% = QCABTUSB, USB\VID_10AB&PID_9208
+%VID_10AB&PID_9209% = QCABTUSB, USB\VID_10AB&PID_9209
+%VID_10AB&PID_9308% = QCABTUSBSWIFTPAIR, USB\VID_10AB&PID_9308
+%VID_10AB&PID_9309% = QCABTUSBSWIFTPAIRA2DPLEA, USB\VID_10AB&PID_9309
+%VID_10AB&PID_9408% = QCABTUSB, USB\VID_10AB&PID_9408
+%VID_10AB&PID_9409% = QCABTUSB, USB\VID_10AB&PID_9409
+%VID_10AB&PID_9508% = QCABTUSB, USB\VID_10AB&PID_9508
+%VID_10AB&PID_9509% = QCABTUSB, USB\VID_10AB&PID_9509
+%VID_10AB&PID_9608% = QCABTUSB, USB\VID_10AB&PID_9608
+%VID_10AB&PID_9609% = QCABTUSB, USB\VID_10AB&PID_9609
+%VID_10AB&PID_9F09% = QCABTUSB, USB\VID_10AB&PID_9F09
+%VID_04CA&PID_3022% = QCABTUSB, USB\VID_04CA&PID_3022
+%VID_0489&PID_E0C7% = QCABTUSBA2DP, USB\VID_0489&PID_E0C7
+%VID_0489&PID_E0C9% = QCABTUSB, USB\VID_0489&PID_E0C9
+%VID_0489&PID_E0CC% = QCABTUSBSWIFTPAIR, USB\VID_0489&PID_E0CC
+%VID_0489&PID_E0CE% = QCABTUSB, USB\VID_0489&PID_E0CE
+%VID_0489&PID_E0CA% = QCABTUSBBLELIB, USB\VID_0489&PID_E0CA
+%VID_0489&PID_E0CB% = QCABTUSB, USB\VID_0489&PID_E0CB
+%VID_0489&PID_E0D0% = QCABTUSB, USB\VID_0489&PID_E0D0
+%VID_0489&PID_E0D6% = QCABTUSBSWIFTPAIRA2DPLEA, USB\VID_0489&PID_E0D6
+%VID_0489&PID_E0DF% = QCABTUSBBLELIB, USB\VID_0489&PID_E0DF
+%VID_0489&PID_E0E1% = QCABTUSBBLELIBDAOFF, USB\VID_0489&PID_E0E1
+%VID_0489&PID_E0E3% = QCABTUSB, USB\VID_0489&PID_E0E3
+%VID_0489&PID_E0EA% = QCABTUSBSWIFTPAIRA2DPLEA, USB\VID_0489&PID_E0EA
+%VID_0489&PID_E0EC% = QCABTUSB, USB\VID_0489&PID_E0EC
+%VID_0489&PID_E115% = QCABTUSBA2DP, USB\VID_0489&PID_E115
+%VID_04CA&PID_3023% = QCABTUSB, USB\VID_04CA&PID_3023
+%VID_04CA&PID_3024% = QCABTUSB, USB\VID_04CA&PID_3024
+%VID_04CA&PID_3A22% = QCABTUSB, USB\VID_04CA&PID_3A22
+%VID_04CA&PID_3A24% = QCABTUSBA2DP, USB\VID_04CA&PID_3A24
+%VID_04CA&PID_3A26% = QCABTUSB, USB\VID_04CA&PID_3A26
+%VID_04CA&PID_3A27% = QCABTUSB, USB\VID_04CA&PID_3A27
+
+;Generic OEM sections
+[QCABTUSB]
+include    = bth.inf
+needs      = BthUsb.NT
+CopyFiles  = BtFilter.Files
+
+[QCABTUSB.HW]
+include    = bth.inf
+needs      = BthUsb.NT.HW
+Needs      = BthLEExtendedAdvertisingOptIn.HW
+AddReg     = BtFilter.HW.AddReg
+
+[QCABTUSB.Services]
+include    = bth.inf
+needs      = BthUsb.NT.Services
+AddService = BtFilter,,BtFilterService
+
+[BtFilterService]
+DisplayName    = "BtFilter"
+ServiceType    = 1 ; KERNEL_DRIVER
+StartType      = 3 ; DEMAND START
+ErrorControl   = 1 ; ERROR_NORMAL
+ServiceBinary  = %12%\btfilter.sys
+AddReg         = BtFilter.AddReg
+
+[BtFilter.HW.AddReg]
+HKR,,"UpperFilters",0x00010000,"BtFilter"
+HKR,,"LowerFilters",0x00010000,"BtFilter"
+HKR,,"VsMsftOpCode",0x00010001,0xFD70
+HKR,,"DisableA2dpOffload",0x00010001,1
+
+;BLELIB
+[QCABTUSBBLELIB]
+include    = bth.inf
+needs      = BthUsb.NT
+CopyFiles  = BtFilter.Files
+
+[QCABTUSBBLELIB.HW]
+include    = bth.inf
+needs      = BthUsb.NT.HW
+AddReg     = BtFilterBLELIB.HW.AddReg
+
+[QCABTUSBBLELIB.Services]
+include    = bth.inf
+needs      = BthUsb.NT.Services
+AddService = BtFilter,,BtFilterService
+
+[BtFilterBLELIB.HW.AddReg]
+HKR,,"UpperFilters",0x00010000,"BtFilter"
+HKR,,"LowerFilters",0x00010000,"BtFilter"
+HKR,,"VsMsftOpCode",0x00010001,0xFD70
+HKR,,"BleLibSupport",0x00010001,0x1
+HKR,,"DisableA2dpOffload",0x00010001,1
+;BLELIB End
+
+;BLELIB DA OFF
+[QCABTUSBBLELIBDAOFF]
+include    = bth.inf
+needs      = BthUsb.NT
+CopyFiles  = BtFilter.Files
+
+[QCABTUSBBLELIBDAOFF.HW]
+include    = bth.inf
+needs      = BthUsb.NT.HW
+AddReg     = BtFilterBLELIBDAOFF.HW.AddReg
+
+[QCABTUSBBLELIBDAOFF.Services]
+include    = bth.inf
+needs      = BthUsb.NT.Services
+AddService = BtFilter,,BtFilterService
+
+[BtFilterBLELIBDAOFF.HW.AddReg]
+HKR,,"UpperFilters",0x00010000,"BtFilter"
+HKR,,"LowerFilters",0x00010000,"BtFilter"
+HKR,,"VsMsftOpCode",0x00010001,0xFD70
+HKR,,"BleLibSupport",0x00010001,0x1
+HKR,,"DisableA2dpOffload",0x00010001,1
+HKR,,"TX_DC_CAL_DA_OFF",0x00010001,1
+;BLELIB DA OFF End
+
+;BORDID start, add registry DetectBoardId.
+[QCABTUSBBORDID]
+include    = bth.inf
+needs      = BthUsb.NT
+CopyFiles  = BtFilter.Files
+
+[QCABTUSBBORDID.HW]
+include    = bth.inf
+needs      = BthUsb.NT.HW
+Needs      = BthLEExtendedAdvertisingOptIn.HW
+Needs      = BthLEConnectedIsochronousStreamsOptIn.HW
+AddReg     = QCABTUSBBORDID.HW.AddReg
+
+[QCABTUSBBORDID.Services]
+include    = bth.inf
+needs      = BthUsb.NT.Services
+AddService = BtFilter,,BtFilterService
+
+[QCABTUSBBORDID.HW.AddReg]
+HKR,,"UpperFilters",0x00010000,"BtFilter"
+HKR,,"LowerFilters",0x00010000,"BtFilter"
+HKR,,"VsMsftOpCode",0x00010001,0xFD70
+HKR,,"DetectBoardId",0x00010001,1
+HKR,,"DisableA2dpOffload",0x00010001,0
+;BORDID
+
+;A2DP
+[QCABTUSBA2DP]
+include    = bth.inf
+needs      = BthUsb.NT
+CopyFiles  = BtFilter.Files
+
+[QCABTUSBA2DP.HW]
+include    = bth.inf
+needs      = BthUsb.NT.HW
+Needs      = BthLEExtendedAdvertisingOptIn.HW
+AddReg     = QCABTUSBA2DP.HW.AddReg
+
+[QCABTUSBA2DP.Services]
+include    = bth.inf
+needs      = BthUsb.NT.Services
+AddService = BtFilter,,BtFilterService
+
+[QCABTUSBA2DP.HW.AddReg]
+HKR,,"UpperFilters",0x00010000,"BtFilter"
+HKR,,"LowerFilters",0x00010000,"BtFilter"
+HKR,,"VsMsftOpCode",0x00010001,0xFD70
+HKR,,"DisableA2dpOffload",0x00010001,0
+HKR,,"QCASwiftPair",0x00010001,0
+;A2DP End
+
+;A2DPLEA
+[QCABTUSBSWIFTPAIRA2DPLEA]
+include    = bth.inf
+needs      = BthUsb.NT
+CopyFiles  = BtFilter.Files
+
+[QCABTUSBSWIFTPAIRA2DPLEA.HW]
+include    = bth.inf
+needs      = BthUsb.NT.HW
+Needs      = BthLEExtendedAdvertisingOptIn.HW
+Needs      = BthLEConnectedIsochronousStreamsOptIn.HW
+AddReg     = QCABTUSBSWIFTPAIRA2DPLEA.HW.AddReg
+
+[QCABTUSBSWIFTPAIRA2DPLEA.Services]
+include    = bth.inf
+needs      = BthUsb.NT.Services
+AddService = BtFilter,,BtFilterService
+
+[QCABTUSBSWIFTPAIRA2DPLEA.HW.AddReg]
+HKR,,"UpperFilters",0x00010000,"BtFilter"
+HKR,,"LowerFilters",0x00010000,"BtFilter"
+HKR,,"VsMsftOpCode",0x00010001,0xFD70
+HKR,,"DisableA2dpOffload",0x00010001,0
+HKR,,"QCASwiftPair",0x00010001,1
+;A2DPLEA End
+
+;SWIFTPAIR
+[QCABTUSBSWIFTPAIR]
+include    = bth.inf
+needs      = BthUsb.NT
+CopyFiles  = BtFilter.Files
+
+[QCABTUSBSWIFTPAIR.HW]
+include    = bth.inf
+needs      = BthUsb.NT.HW
+Needs      = BthLEExtendedAdvertisingOptIn.HW
+AddReg     = QCABTUSBSWIFTPAIR.HW.AddReg
+
+[QCABTUSBSWIFTPAIR.Services]
+include    = bth.inf
+needs      = BthUsb.NT.Services
+AddService = BtFilter,,BtFilterService
+
+[QCABTUSBSWIFTPAIR.HW.AddReg]
+HKR,,"UpperFilters",0x00010000,"BtFilter"
+HKR,,"LowerFilters",0x00010000,"BtFilter"
+HKR,,"VsMsftOpCode",0x00010001,0xFD70
+HKR,,"QCASwiftPair",0x00010001,1
+HKR,,"DisableA2dpOffload",0x00010001,1
+;SWIFTPAIR End
+
+;A2DP + SWIFTPAIR
+[QCABTUSBSWIFTPAIRA2DP]
+include    = bth.inf
+needs      = BthUsb.NT
+CopyFiles  = BtFilter.Files
+
+[QCABTUSBSWIFTPAIRA2DP.HW]
+include    = bth.inf
+needs      = BthUsb.NT.HW
+Needs      = BthLEExtendedAdvertisingOptIn.HW
+AddReg     = QCABTUSBSWIFTPAIRA2DP.HW.AddReg
+
+[QCABTUSBSWIFTPAIRA2DP.Services]
+include    = bth.inf
+needs      = BthUsb.NT.Services
+AddService = BtFilter,,BtFilterService
+
+[QCABTUSBSWIFTPAIRA2DP.HW.AddReg]
+HKR,,"UpperFilters",0x00010000,"BtFilter"
+HKR,,"LowerFilters",0x00010000,"BtFilter"
+HKR,,"VsMsftOpCode",0x00010001,0xFD70
+HKR,,"DisableA2dpOffload",0x00010001,0
+HKR,,"QCASwiftPair",0x00010001,1
+;A2DP + SWIFTPAIR
+
+[BtFilter.AddReg]
+HKR,Parameters,FirmwareBinFolder,0x00000,"\SystemRoot\System32\drivers\"
+HKR,Parameters,BtFilterWakeUpEnable,0x00010003,0
+HKR,Parameters,BtFilterDeviceDetection,0x00010003,0
+HKR,Parameters,DownloadFirmwareFlags,0x00010001,7
+HKR,Parameters,EnableFirmwareDump,0x00010003,2
+HKR,Parameters,HciDumpSize,0x00010001,256
+HKR,Parameters,BtSnoopHciEnabled,0x00010001,0
+HKR,Parameters,HspDumpToWlan,0x00010001,0
+HKR,Parameters,HspPldr,0x00010001,0
+
+;Common sections
+[BtFilter.Files]
+btfilter.sys
+AthrBT_0x00130200.dfu
+ramps_0x00130200.dfu
+ramps_0x00130200_0104.dfu
+ramps_0x00130200_0105.dfu
+ramps_0x00130200_0106.dfu
+ramps_0x00130200_0109.dfu
+
+AthrBT_0x00130201.dfu
+ramps_0x00130201.dfu
+ramps_0x00130201_010a.dfu
+ramps_0x00130201_010b.dfu
+ramps_0x00130201_030a.dfu
+ramps_0x00130201_gf.dfu
+ramps_0x00130201_gf_010a.dfu
+ramps_0x00130201_gf_010b.dfu
+ramps_0x00130201_gf_030a.dfu
+
+ramps_0x00130201_LEHP.dfu
+ramps_0x00130201_010a_LEHP.dfu
+ramps_0x00130201_010b_LEHP.dfu
+ramps_0x00130201_gf_LEHP.dfu
+ramps_0x00130201_gf_010a_LEHP.dfu
+ramps_0x00130201_gf_010b_LEHP.dfu
+
+[Strings]
+ProviderName       = "Qualcomm Atheros Communications"
+ManufacturerName   = "Qualcomm Atheros Communications"
+SourceDisk         = "Qualcomm Atheros CD"
+
+VID_0CF3&PID_E600  = "Qualcomm FastConnect 6900 Bluetooth Adapter"
+VID_2C7C&PID_0137  = "Qualcomm FastConnect 6900 Bluetooth Adapter"
+VID_10AB&PID_9108  = "Qualcomm FastConnect 6900 Bluetooth Adapter"
+VID_10AB&PID_9109  = "Qualcomm FastConnect 6900 Bluetooth Adapter"
+VID_10AB&PID_9208  = "Qualcomm FastConnect 6900 Bluetooth Adapter"
+VID_10AB&PID_9209  = "Qualcomm FastConnect 6900 Bluetooth Adapter"
+VID_10AB&PID_9308  = "Qualcomm FastConnect 6900 Bluetooth Adapter"
+VID_10AB&PID_9309  = "Qualcomm FastConnect 6900 Bluetooth Adapter"
+VID_10AB&PID_9408  = "Qualcomm FastConnect 6900 Bluetooth Adapter"
+VID_10AB&PID_9409  = "Qualcomm FastConnect 6900 Bluetooth Adapter"
+VID_10AB&PID_9508  = "Qualcomm FastConnect 6900 Bluetooth Adapter"
+VID_10AB&PID_9509  = "Qualcomm FastConnect 6900 Bluetooth Adapter"
+VID_10AB&PID_9608  = "Qualcomm FastConnect 6900 Bluetooth Adapter"
+VID_10AB&PID_9609  = "Qualcomm FastConnect 6900 Bluetooth Adapter"
+VID_10AB&PID_9F09  = "Qualcomm FastConnect 6900 Bluetooth Adapter"
+VID_04CA&PID_3022  = "Qualcomm FastConnect 6900 Bluetooth Adapter"
+VID_0489&PID_E0C7  = "Qualcomm FastConnect 6900 Bluetooth Adapter"
+VID_0489&PID_E0C9  = "Qualcomm FastConnect 6900 Bluetooth Adapter"
+VID_0489&PID_E0CA  = "Qualcomm FastConnect 6900 Bluetooth Adapter"
+VID_0489&PID_E0CB  = "Qualcomm FastConnect 6900 Bluetooth Adapter"
+VID_0489&PID_E0CC  = "Qualcomm FastConnect 6900 Bluetooth Adapter"
+VID_0489&PID_E0CE  = "Qualcomm FastConnect 6900 Bluetooth Adapter"
+VID_0489&PID_E0D0  = "Qualcomm FastConnect 6900 Bluetooth Adapter"
+VID_0489&PID_E0D6  = "Qualcomm FastConnect 6900 Bluetooth Adapter"
+VID_0489&PID_E0DF  = "Qualcomm FastConnect 6900 Bluetooth Adapter"
+VID_0489&PID_E0E1  = "Qualcomm FastConnect 6900 Bluetooth Adapter"
+VID_0489&PID_E0E3  = "Qualcomm FastConnect 6900 Bluetooth Adapter"
+VID_0489&PID_E0EA  = "Qualcomm FastConnect 6900 Bluetooth Adapter"
+VID_0489&PID_E0EC  = "Qualcomm FastConnect 6900 Bluetooth Adapter"
+VID_0489&PID_E115  = "Qualcomm FastConnect 6900 Bluetooth Adapter"
+VID_04CA&PID_3023  = "Qualcomm FastConnect 6900 Bluetooth Adapter"
+VID_04CA&PID_3024  = "Qualcomm FastConnect 6900 Bluetooth Adapter"
+VID_04CA&PID_3A22  = "Qualcomm FastConnect 6900 Bluetooth Adapter"
+VID_04CA&PID_3A24  = "Qualcomm FastConnect 6900 Bluetooth Adapter"
+VID_04CA&PID_3A26  = "Qualcomm FastConnect 6900 Bluetooth Adapter"
+VID_04CA&PID_3A27  = "Qualcomm FastConnect 6900 Bluetooth Adapter"

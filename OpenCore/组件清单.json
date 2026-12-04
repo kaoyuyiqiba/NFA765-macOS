@@ -1,0 +1,170 @@
+{
+  "系统": "macOS 15.8.1 (24H32), x86_64",
+  "OpenCore": "1.0.8",
+  "CPU": "Intel Q1LR，用户确认",
+  "主板": "型号未确认",
+  "组件": [
+    {
+      "路径": "Lilu.kext",
+      "启用": true,
+      "BundleID": "as.vit9696.Lilu",
+      "版本": "1.7.2"
+    },
+    {
+      "路径": "VirtualSMC.kext",
+      "启用": true,
+      "BundleID": "as.vit9696.VirtualSMC",
+      "版本": "1.3.8"
+    },
+    {
+      "路径": "SMCProcessor.kext",
+      "启用": true,
+      "BundleID": "as.vit9696.SMCProcessor",
+      "版本": "1.3.8"
+    },
+    {
+      "路径": "SMCSuperIO.kext",
+      "启用": true,
+      "BundleID": "ru.joedm.SMCSuperIO",
+      "版本": "1.3.8"
+    },
+    {
+      "路径": "SMCRadeonSensors.kext",
+      "启用": true,
+      "BundleID": "org.ChefKiss.SMCRadeonSensors",
+      "版本": "2.4.0"
+    },
+    {
+      "路径": "WhateverGreen.kext",
+      "启用": true,
+      "BundleID": "as.vit9696.WhateverGreen",
+      "版本": "1.7.1"
+    },
+    {
+      "路径": "AppleALC.kext",
+      "启用": true,
+      "BundleID": "as.vit9696.AppleALC",
+      "版本": "1.9.8"
+    },
+    {
+      "路径": "RealtekRTL8111.kext",
+      "启用": true,
+      "BundleID": "com.insanelymac.RealtekRTL8111",
+      "版本": "3.0.0"
+    },
+    {
+      "路径": "RestrictEvents.kext",
+      "启用": true,
+      "BundleID": "as.vit9696.RestrictEvents",
+      "版本": "1.1.6"
+    },
+    {
+      "路径": "CpuTopologyRebuild.kext",
+      "启用": true,
+      "BundleID": "org.b00t0x.CpuTopologyRebuild",
+      "版本": "2.0.2"
+    },
+    {
+      "路径": "USBToolBox.kext",
+      "启用": true,
+      "BundleID": "com.dhinakg.USBToolBox.kext",
+      "版本": "1.2.0"
+    },
+    {
+      "路径": "UTBMap.kext",
+      "启用": true,
+      "BundleID": "com.dhinakg.USBToolBox.map",
+      "版本": "1.1"
+    },
+    {
+      "路径": "HoRNDIS.kext",
+      "启用": true,
+      "BundleID": "com.joshuawise.kexts.HoRNDIS",
+      "版本": "9.2"
+    },
+    {
+      "路径": "AMFIPass.kext",
+      "启用": true,
+      "BundleID": "com.dhinakg.AMFIPass",
+      "版本": "1.4.1"
+    },
+    {
+      "路径": "WhateverXe.kext",
+      "启用": false,
+      "BundleID": "org.b00t0x.WhateverXe",
+      "版本": "0.5.0"
+    },
+    {
+      "路径": "IOSkywalkFamily.kext",
+      "启用": false,
+      "BundleID": "com.apple.iokit.IOSkywalkFamily",
+      "版本": "1.0"
+    },
+    {
+      "路径": "IO80211FamilyLegacy.kext",
+      "启用": false,
+      "BundleID": "com.apple.iokit.IO80211FamilyLegacy",
+      "版本": "12.0"
+    },
+    {
+      "路径": "AirportBrcmFixup.kext",
+      "启用": false,
+      "BundleID": "as.lvs1974.AirportBrcmFixup",
+      "版本": "2.2.1"
+    },
+    {
+      "路径": "IO80211FamilyLegacy.kext/Contents/PlugIns/AirPortBrcmNIC.kext",
+      "启用": false,
+      "BundleID": "com.apple.driver.AirPort.BrcmNIC",
+      "版本": "14.0"
+    },
+    {
+      "路径": "AirportBrcmFixup.kext/Contents/PlugIns/AirPortBrcmNIC_Injector.kext",
+      "启用": false,
+      "BundleID": "as.lvs1974.AirportBrcmNICInjector",
+      "版本": "1.0"
+    },
+    {
+      "路径": "BrcmFirmwareData.kext",
+      "启用": true,
+      "BundleID": "as.acidanthera.BrcmFirmwareStore",
+      "版本": "2.7.2"
+    },
+    {
+      "路径": "BrcmPatchRAM3.kext",
+      "启用": true,
+      "BundleID": "as.acidanthera.BrcmPatchRAM3",
+      "版本": "2.7.2"
+    },
+    {
+      "路径": "BlueToolFixup.kext",
+      "启用": true,
+      "BundleID": "as.acidanthera.BlueToolFixup",
+      "版本": "2.7.2"
+    },
+    {
+      "路径": "Nfa765Bluetooth.kext",
+      "启用": true,
+      "BundleID": "org.nfa765.bluetooth.firmware",
+      "版本": "0.1.0"
+    },
+    {
+      "路径": "Nfa765Wifi.kext",
+      "启用": true,
+      "BundleID": "org.nfa765.Nfa765Wifi",
+      "版本": "0.8.0"
+    },
+    {
+      "路径": "Nfa765Airport.kext",
+      "启用": true,
+      "BundleID": "org.nfa765.Nfa765Airport",
+      "版本": "0.8.0"
+    }
+  ],
+  "已清除的NVRAM键": [
+    "bluetoothExternalDongleFailed",
+    "bluetoothInternalControllerInfo",
+    "OCBt0080",
+    "OCBtOrder"
+  ]
+}
