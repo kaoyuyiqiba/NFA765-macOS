@@ -1,6 +1,32 @@
-# NFA765 macOS 无线驱动
+# NFA765 macOS Wi-Fi 与蓝牙音频
 
-当前版本 **0.8.0**，面向高通 **NFA765 / WCN6855** 的实验性 macOS 无线驱动。包含源码、固件、驱动下载及当前本机 OpenCore 脱敏配置。
+**简体中文** | [English](README.en.md)
+
+当前版本 **0.8.0**，面向高通 **NFA765 / WCN6855** 的实验性 macOS 无线驱动。包含 Wi-Fi 源码与固件、独立 aptX / LHDC 蓝牙音频模块，以及本机 OpenCore 脱敏配置。
+
+## 项目入口与版本
+
+| 部分 | 版本 | 说明 |
+| --- | --- | --- |
+| Wi-Fi 驱动 | **0.8.0** | 原生 Wi-Fi 菜单、Nfa765Wifi / Nfa765Airport；[下载](https://github.com/kaoyuyiqiba/NFA765-macOS/releases/tag/v0.8.0) |
+| aptX / LHDC 音频扩展 | **0.2.0 experimental** | [中文说明](addons/nfa765-audio/README.md) · [English](addons/nfa765-audio/README.en.md) |
+| 蓝牙基础 | **0.5（音频开发时的历史基础版本）** | 独立于 Wi-Fi 和音频扩展版本；仓库 OC 组件记录见下表 |
+| OpenCore 参考配置 | **1.0.8** | [脱敏说明](OpenCore/README.md)，仅供本机配置参考 |
+
+## 原生蓝牙音频扩展（独立实验版）
+
+[aptX / LHDC 音频模块](addons/nfa765-audio/README.md)独立于 Wi-Fi 0.8.0，
+音频扩展版本为 **0.2.0 experimental**，历史蓝牙基础版本记录为 **0.5**。
+它不替换仓库中的 Wi-Fi 驱动或 OpenCore 配置。
+
+- 保留 macOS 原生配对与声音选择、音量和静音，提供独立 aptX / LHDC 输出。
+- 已在 IE 80S BT 上验证 Classic aptX，以及 **LHDC V2、44.1 kHz / 24 位立体声、目标 400 kbps 可变码率**；用户确认音乐正常。
+- LHDC 90 秒播放、暂停重播与传输进程中断后自动恢复通过；测试记录来自 2026-11-06，未在本次上传时重做实机测试。
+- **实际重启、睡眠唤醒、长期稳定性和其他耳机未验证**，仍使用实验性的经典蓝牙用户态通道。
+
+[安装、构建、自动连接与 aptX 回退](addons/nfa765-audio/LHDC-移植说明.md) ·
+[第三方许可](addons/nfa765-audio/THIRD_PARTY_NOTICES.md) ·
+[验证记录](addons/nfa765-audio/research/lhdc/validation.json)
 
 ## 系统与构建
 
@@ -61,21 +87,6 @@ GitHub Release 是下载发布页，不表示驱动已改成无日志 RELEASE �
 本包去除机器身份、历史备份与其他系统启动文件；保留当前启用状态。它是参考配置，不是通用 EFI，也不能代替个人完整恢复备份。
 其他机器必须重新生成 SMBIOS 身份并调整 USB、ACPI、CPU、显卡及设备路径。
 
-## 原生蓝牙音频扩展（独立实验版）
-
-[aptX / LHDC 音频模块](addons/nfa765-audio/README.md)独立于 Wi-Fi 0.8.0，
-音频扩展版本为 **0.2.0 experimental**，历史蓝牙基础版本记录为 **0.5**。
-它不替换仓库中的 Wi-Fi 驱动或 OpenCore 配置。
-
-- 保留 macOS 原生配对与声音选择、音量和静音，提供独立 aptX / LHDC 输出。
-- 已在 IE 80S BT 上验证 Classic aptX，以及 **LHDC V2、44.1 kHz / 24 位立体声、目标 400 kbps 可变码率**；用户确认音乐正常。
-- LHDC 90 秒播放、暂停重播与传输进程中断后自动恢复通过；测试记录来自 2026-11-06，未在本次上传时重做实机测试。
-- **实际重启、睡眠唤醒、长期稳定性和其他耳机未验证**，仍使用实验性的经典蓝牙用户态通道。
-
-[安装、构建、自动连接与 aptX 回退](addons/nfa765-audio/LHDC-移植说明.md) ·
-[第三方许可](addons/nfa765-audio/THIRD_PARTY_NOTICES.md) ·
-[验证记录](addons/nfa765-audio/research/lhdc/validation.json)
-
 ## 编译与检查
 
 需要 Intel macOS、Xcode Command Line Tools 及匹配的 Kernel SDK。在仓库根目录：
@@ -108,6 +119,7 @@ python3 scripts/build-sae.py
 ## 许可证
 
 见 [NOTICE](network/NOTICE.md)、[上游说明](network/NOTICE.upstream.md)及原文件版权。
-macOS 桥接/前端修改为 GPL-2.0-only；OpenBSD、SAE 依赖和固件保留各自许可证。
+Wi-Fi macOS 桥接/前端修改为 GPL-2.0-only；OpenBSD、SAE 依赖和固件保留各自许可证。
+音频模块另见 [第三方许可](addons/nfa765-audio/THIRD_PARTY_NOTICES.md)：LHDC 编码器为 GPL-3.0，libfreeaptx 为 LGPL-2.1-or-later。
 不包含 Windows 驱动或从 Windows 私有驱动提取的固件。
 OC 第三方组件保留原元数据与可用许可证，不因本仓库发布而改变许可。
