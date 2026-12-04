@@ -1,0 +1,40 @@
+{
+  "license": "GPL-2.0, original per-file notices retained",
+  "files": [
+    {
+      "path": "drivers/net/wireless/ath/ath11k/wmi.c",
+      "file": "linux-v6.6-wmi.c",
+      "url": "https://raw.githubusercontent.com/torvalds/linux/ffc253263a1375a65fa6c9f62a893e9767fbebfa/drivers/net/wireless/ath/ath11k/wmi.c",
+      "revision": "ffc253263a1375a65fa6c9f62a893e9767fbebfa",
+      "sha256": "34eedc732341d52c131dc2d4cb2ea6f3ec56a326521cc2c21785077444d8a388"
+    },
+    {
+      "path": "drivers/net/wireless/ath/ath11k/wmi.h",
+      "file": "linux-v6.6-wmi.h",
+      "url": "https://raw.githubusercontent.com/torvalds/linux/ffc253263a1375a65fa6c9f62a893e9767fbebfa/drivers/net/wireless/ath/ath11k/wmi.h",
+      "revision": "ffc253263a1375a65fa6c9f62a893e9767fbebfa",
+      "sha256": "e91ac977d0bf210feb93f4985072899ebd60e3e30d9544a04afca953d2eb76a0"
+    },
+    {
+      "path": "drivers/net/wireless/ath/ath11k/reg.c",
+      "file": "linux-v6.6-reg.c",
+      "url": "https://raw.githubusercontent.com/torvalds/linux/ffc253263a1375a65fa6c9f62a893e9767fbebfa/drivers/net/wireless/ath/ath11k/reg.c",
+      "revision": "ffc253263a1375a65fa6c9f62a893e9767fbebfa",
+      "sha256": "5333c78157310977b851738bd3480b37355d95afb197ffcf47124e131b3eb2fd"
+    },
+    {
+      "path": "drivers/net/wireless/ath/ath11k/mac.c",
+      "file": "linux-v6.6-mac.c",
+      "url": "https://raw.githubusercontent.com/torvalds/linux/ffc253263a1375a65fa6c9f62a893e9767fbebfa/drivers/net/wireless/ath/ath11k/mac.c",
+      "revision": "ffc253263a1375a65fa6c9f62a893e9767fbebfa",
+      "sha256": "2e450b8aac9be16bed08cf0708a0f249942ff5213a949d8f5f3c0d2fb5064355"
+    },
+    {
+      "path": "net/wireless/scan.c",
+      "file": "linux-v6.6-scan.c",
+      "url": "https://raw.githubusercontent.com/torvalds/linux/ffc253263a1375a65fa6c9f62a893e9767fbebfa/net/wireless/scan.c",
+      "revision": "ffc253263a1375a65fa6c9f62a893e9767fbebfa",
+      "sha256": "91f824ca7d8170c23f2059c8ab4956ad325be0ef4a33e0f6a28bdd652dbe073d"
+    }
+  ]
+}

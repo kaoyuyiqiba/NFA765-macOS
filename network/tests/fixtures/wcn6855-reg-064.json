@@ -1,0 +1,34 @@
+[
+  {
+    "file": "wcn6855-reg-064-0.bin",
+    "sha256": "b0d456146186159af81cb66dec721f26a244b200a8eba27d406261d8a6ac043d",
+    "bytes": 560,
+    "phy_id": 0,
+    "alpha2": "BR",
+    "provenance": "QwzLog reg-wire from this Mac running 0.6.4; firmware 0x11088c35; no synthetic changes"
+  },
+  {
+    "file": "wcn6855-reg-064-1.bin",
+    "sha256": "1823ce4d9aaea91779fae7bcc241ed1c26b12ed81eb052fe719672db361ada8c",
+    "bytes": 560,
+    "phy_id": 1,
+    "alpha2": "BR",
+    "provenance": "QwzLog reg-wire from this Mac running 0.6.4; firmware 0x11088c35; no synthetic changes"
+  },
+  {
+    "file": "wcn6855-reg-064-2.bin",
+    "sha256": "b0d456146186159af81cb66dec721f26a244b200a8eba27d406261d8a6ac043d",
+    "bytes": 560,
+    "phy_id": 0,
+    "alpha2": "BR",
+    "provenance": "QwzLog reg-wire from this Mac running 0.6.4; firmware 0x11088c35; no synthetic changes"
+  },
+  {
+    "file": "wcn6855-reg-064-3.bin",
+    "sha256": "1823ce4d9aaea91779fae7bcc241ed1c26b12ed81eb052fe719672db361ada8c",
+    "bytes": 560,
+    "phy_id": 1,
+    "alpha2": "BR",
+    "provenance": "QwzLog reg-wire from this Mac running 0.6.4; firmware 0x11088c35; no synthetic changes"
+  }
+]

@@ -1,0 +1,4508 @@
+diff -ruN upstream/openbsd/sys/dev/ic/qwx.c openbsd/sys/dev/ic/qwx.c
+--- upstream/openbsd/sys/dev/ic/qwx.c	2026-11-04 00:47:04
++++ openbsd/sys/dev/ic/qwx.c	2026-11-07 07:27:15
+@@ -69,6 +69,7 @@
+ 
+ #include <machine/bus.h>
+ #include <machine/intr.h>
++#include <qwzmac/tx_debug.h>
+ 
+ #ifdef __HAVE_FDT
+ #include <dev/ofw/openfirm.h>
+@@ -118,6 +119,7 @@
+ 
+ #include <dev/ic/qwxreg.h>
+ #include <dev/ic/qwxvar.h>
++#include <qwzmac/sixghz_join.h>
+ 
+ #ifdef QWX_DEBUG
+ uint32_t	qwx_debug = 0
+@@ -130,6 +132,8 @@
+ /*		    | QWX_D_MAC */
+ /*		    | QWX_D_MGMT */
+ 		;
++#else
++uint32_t qwx_debug = 0; /* RELEASE diagnostics disabled by default. */
+ #endif
+ 
+ int qwx_ce_init_pipes(struct qwx_softc *);
+@@ -151,11 +155,16 @@
+ int qwx_qmi_event_server_arrive(struct qwx_softc *);
+ int qwx_mac_register(struct qwx_softc *);
+ int qwx_mac_start(struct qwx_softc *);
++static void qwx_configured_country(struct qwx_softc *);
+ void qwx_mac_scan_finish(struct qwx_softc *);
+ int qwx_mac_mgmt_tx_wmi(struct qwx_softc *, struct qwx_vif *, uint8_t,
+     struct ieee80211_node *, struct mbuf *);
++static int qwx_mac_mgmt_tx_tagged(struct qwx_softc *, struct qwx_vif *, uint8_t,
++    struct ieee80211_node *, struct mbuf *, uint64_t, uint32_t);
++static void qwx_auth_mgmt_done(struct qwx_softc *, struct qwx_tx_data *, int);
++static void qwx_6_reg_reset(struct qwx_softc *);
+ int qwx_dp_tx(struct qwx_softc *, struct qwx_vif *, uint8_t,
+-    struct ieee80211_node *, struct mbuf *);
++    struct ieee80211_node *, struct mbuf *, struct qwzmac_tx_stamp *);
+ int qwx_dp_tx_send_reo_cmd(struct qwx_softc *, struct dp_rx_tid *,
+     enum hal_reo_cmd_type , struct ath11k_hal_reo_cmd *,
+     void (*func)(struct qwx_dp *, void *, enum hal_reo_cmd_status));
+@@ -239,6 +248,11 @@
+ 	struct qwx_softc *sc = ifp->if_softc;
+ 	struct ieee80211com *ic = &sc->sc_ic;
+ 	int s = splnet();
++	++sc->flow_diag.init_attempts;
++    sc->regdom_set_by_user=false;
++    qwx_6_reg_reset(sc);
++	sc->flow_diag.init_error=0;
++	sc->flow_diag.init_stage=1;
+ 
+ 	sc->fw_mode = ATH11K_FIRMWARE_MODE_NORMAL;
+ 	/*
+@@ -268,6 +282,16 @@
+ 	sc->frame_mode = ATH11K_HW_TXRX_NATIVE_WIFI;
+ 	ic->ic_state = IEEE80211_S_INIT;
+ 	sc->ns_nstate = IEEE80211_S_INIT;
++#ifdef QWZMAC
++	/* A stopped radio cannot leave a native ticket pending forever. */
++	if (ifp->if_qwzmac_scan_active || ifp->if_qwzmac_scan_pending) {
++		ifp->if_qwzmac_scan_done = ifp->if_qwzmac_scan_pending ?
++		    ifp->if_qwzmac_scan_ticket : ifp->if_qwzmac_scan_active;
++		ifp->if_qwzmac_scan_done_error = ECANCELED;
++	}
++	ifp->if_qwzmac_scan_active = ifp->if_qwzmac_scan_pending = 0;
++	ifp->if_qwzmac_scan_cache = 0;
++#endif
+ 	sc->scan.state = ATH11K_SCAN_IDLE;
+ 	sc->vdev_id_11d_scan = QWX_11D_INVALID_VDEV_ID;
+ 
+@@ -279,27 +303,31 @@
+ 
+ 	error = qwx_core_init(sc);
+ 	if (error) {
+-		splx(s);
+-		return error;
++		goto failed;
+ 	}
+ 
++	sc->flow_diag.init_stage=2;
+ 	/* wait for QRTR init to be done */
+ 	while (sc->qrtr_server.node == QRTR_NODE_BCAST) {
+ 		error = tsleep_nsec(&sc->qrtr_server, 0, "qwxqrtr",
+ 		    SEC_TO_NSEC(5));
+ 		if (error) {
+ 			printf("%s: qrtr init timeout\n", sc->sc_dev.dv_xname);
+-			splx(s);
+-			return error;
++			goto failed;
+ 		}
+ 	}
+ 
++	sc->flow_diag.init_stage=3;
+ 	error = qwx_qmi_event_server_arrive(sc);
+ 	if (error) {
+-		splx(s);
+-		return error;
++		goto failed;
+ 	}
+ 
++    /* Firmware/WMI is ready. Like ath11k's user regulatory hint, request
++     * a country and wait for its real regulatory event to grant channels.
++     * No synthesized rules or changes to accepted-country reporting. */
++    qwx_configured_country(sc);
++
+ 	if (sc->attached) {
+ 		/* Update MAC in case the upper layers changed it. */
+ 		IEEE80211_ADDR_COPY(ic->ic_myaddr,
+@@ -322,22 +350,34 @@
+ 	}
+ 
+ 	if (ifp->if_flags & IFF_UP) {
++		sc->flow_diag.init_stage=4;
+ 		error = qwx_mac_start(sc);
+ 		if (error) {
+-			splx(s);
+-			return error;
++			goto failed;
+ 		}
+ 
+ 		refcnt_init(&sc->task_refs);
+ 		ifq_clr_oactive(&ifp->if_snd);
++		/* qwx_core_init/mac_start created fresh firmware/rings. An old
++		 * key completion can no longer satisfy a new transaction. */
++		sc->install_key_pending = sc->install_key_desynced = 0;
++		sc->install_key_done = 0;
++		sc->qfullmsk = 0;
+ 
+ 		ifp->if_flags |= IFF_RUNNING;
+ 		sc->ops.irq_enable(sc);
+ 		ieee80211_begin_scan(ifp);
+ 	}
+ 
++	sc->flow_diag.init_stage=5;
+ 	splx(s);
+ 	return 0;
++failed:
++	++sc->flow_diag.init_failures;
++	sc->flow_diag.init_error=error;
++	sc->flow_diag.init_fail_stage=sc->flow_diag.init_stage;
++	splx(s);
++	return error;
+ }
+ 
+ void
+@@ -410,6 +450,7 @@
+ qwx_del_task_all(struct qwx_softc *sc)
+ {
+ 	qwx_del_task(sc, sc->sc_nswq, &sc->newstate_task);
++	qwx_del_task(sc, sc->sc_nswq, &sc->wmm_task);
+ 	qwx_del_task(sc, systq, &sc->setkey_task);
+ 	qwx_setkey_clear(sc);
+ 	qwx_del_task(sc, systq, &sc->ba_task);
+@@ -421,6 +462,9 @@
+ void
+ qwx_vif_purge(struct qwx_softc *sc)
+ {
++    sc->six_join_pending=0;
++    sc->sc_ic.ic_if.if_qwzmac_auth_generation=0;
++    sc->sc_ic.ic_if.if_qwzmac_auth_frequency=0;
+ 	struct qwx_vif *arvif = &sc->sc_vif;
+ 	struct qwx_txmgmt_queue *txmgmt;
+ 	int i;
+@@ -429,11 +473,25 @@
+ 	for (i = 0; i < nitems(txmgmt->data); i++) {
+ 		struct qwx_tx_data *tx_data = &txmgmt->data[i];
+ 
++        if (tx_data->auth_generation && tx_data->mgmt_cookie >= 8 &&
++            tx_data->mgmt_cookie < nitems(sc->auth_tx_ids))
++            sc->auth_tx_ids[tx_data->mgmt_cookie] = 2;
++        qwx_auth_mgmt_done(sc, tx_data, 0);
+ 		if (tx_data->m) {
++            if (tx_data->map && tx_data->map->dm_mapsize) {
++                bus_dmamap_sync(sc->sc_dmat,tx_data->map,0,
++                    tx_data->map->dm_mapsize,BUS_DMASYNC_POSTWRITE);
++                bus_dmamap_unload(sc->sc_dmat,tx_data->map);
++            }
+ 			m_freem(tx_data->m);
+ 			tx_data->m = NULL;
+ 		}
++		if (tx_data->ni) {
++			ieee80211_release_node(&sc->sc_ic, tx_data->ni);
++			tx_data->ni = NULL;
++		}
+ 	}
++	txmgmt->cur = txmgmt->queued = 0;
+ }
+ 
+ void
+@@ -500,6 +558,16 @@
+ 
+ 	sc->sc_flags &= ~QWX_FLAG_ROAMING;
+ 
++#ifdef QWZMAC
++	/* A stopped radio cannot leave a native ticket pending forever. */
++	if (ifp->if_qwzmac_scan_active || ifp->if_qwzmac_scan_pending) {
++		ifp->if_qwzmac_scan_done = ifp->if_qwzmac_scan_pending ?
++		    ifp->if_qwzmac_scan_ticket : ifp->if_qwzmac_scan_active;
++		ifp->if_qwzmac_scan_done_error = ECANCELED;
++	}
++	ifp->if_qwzmac_scan_active = ifp->if_qwzmac_scan_pending = 0;
++	ifp->if_qwzmac_scan_cache = 0;
++#endif
+ 	sc->scan.state = ATH11K_SCAN_IDLE;
+ 	sc->vdev_id_11d_scan = QWX_11D_INVALID_VDEV_ID;
+ 	sc->pdevs_active = 0;
+@@ -577,6 +645,7 @@
+ 		    (IFF_UP | IFF_RUNNING)) {
+ 			qwx_stop(ifp);
+ 			err = qwx_init(ifp);
++			if (err) qwx_stop(ifp);
+ 		}
+ 	}
+ 
+@@ -587,7 +656,8 @@
+ }
+ 
+ int
+-qwx_tx(struct qwx_softc *sc, struct mbuf *m, struct ieee80211_node *ni)
++qwx_tx(struct qwx_softc *sc, struct mbuf *m, struct ieee80211_node *ni,
++    struct qwzmac_tx_stamp *trace)
+ {
+ 	struct ieee80211com *ic = &sc->sc_ic;
+ 	struct ieee80211_frame *wh;
+@@ -636,7 +706,9 @@
+ 	if (frame_type == IEEE80211_FC0_TYPE_MGT)
+ 		return qwx_mac_mgmt_tx_wmi(sc, arvif, pdev_id, ni, m);
+ 
+-	return qwx_dp_tx(sc, arvif, pdev_id, ni, m);
++	int error=qwx_dp_tx(sc, arvif, pdev_id, ni, m, trace);
++	if (error) qwzmac_tx_trace_failure(&sc->tx_trace,trace,error);
++	return error;
+ }
+ 
+ void
+@@ -652,6 +724,7 @@
+ 		return;
+ 
+ 	for (;;) {
++		struct qwzmac_tx_stamp trace={0};
+ 		/* why isn't this done per-queue? */
+ 		if (sc->qfullmsk != 0) {
+ 			ifq_set_oactive(&ifp->if_snd);
+@@ -681,7 +754,9 @@
+ 		if (ifp->if_bpf != NULL)
+ 			bpf_mtap(ifp->if_bpf, m, BPF_DIRECTION_OUT);
+ #endif
++		qwzmac_tx_trace_prepare(&sc->tx_trace,m,&trace,getnsecuptime());
+ 		if ((m = ieee80211_encap(ifp, m, &ni)) == NULL) {
++			qwzmac_tx_trace_failure(&sc->tx_trace,&trace,ENOBUFS);
+ 			ifp->if_oerrors++;
+ 			continue;
+ 		}
+@@ -691,7 +766,7 @@
+ 		if (ic->ic_rawbpf != NULL)
+ 			bpf_mtap(ic->ic_rawbpf, m, BPF_DIRECTION_OUT);
+ #endif
+-		if (qwx_tx(sc, m, ni) != 0) {
++		if (qwx_tx(sc, m, ni, &trace) != 0) {
+ 			ieee80211_release_node(ic, ni);
+ 			ifp->if_oerrors++;
+ 			continue;
+@@ -788,12 +863,95 @@
+ 	qwx_queue_setkey_cmd(ic, ni, k, QWX_DEL_KEY);
+ }
+ 
++static void
++qwx_key_command_failed(struct qwx_softc *sc)
++{
++	struct ieee80211com *ic = &sc->sc_ic;
++	struct ifnet *ifp = &ic->ic_if;
++
++	sc->install_key_pending = 0;
++	if (sc->install_key_desynced)
++		return;
++	sc->install_key_desynced = 1;
++	if (ic->ic_bss != NULL)
++		ic->ic_bss->ni_port_valid = 0;
++	if (LINK_STATE_IS_UP(ifp->if_link_state))
++		ieee80211_set_link_state(ic, LINK_STATE_DOWN);
++	/* The init task serializes reset with ioctl/stop. Never reset in IRQ. */
++	if ((ifp->if_flags & (IFF_UP | IFF_RUNNING)) ==
++	    (IFF_UP | IFF_RUNNING) &&
++	    !test_bit(ATH11K_FLAG_CRASH_FLUSH, sc->sc_flags))
++		task_add(systq, &sc->init_task);
++}
++
++static int
++qwx_key_command(struct qwx_softc *sc,
++    struct wmi_vdev_install_key_arg *arg, uint8_t pdev_id)
++{
++	uint64_t deadline, now;
++	int ret;
++
++	if (sc->install_key_desynced)
++		return EIO;
++	if (sc->install_key_pending)
++		return EBUSY;
++	sc->install_key_done = 0;
++	sc->install_key_status = EIO;
++	sc->install_key_pending = 1;
++	sc->install_key_vdev_id = arg->vdev_id;
++	sc->install_key_idx = arg->key_idx;
++	IEEE80211_ADDR_COPY(sc->install_key_macaddr, arg->macaddr);
++	ret = qwx_wmi_vdev_install_key(sc, arg, pdev_id);
++	if (ret) {
++		qwx_key_command_failed(sc);
++		return ret;
++	}
++	/* WMI submission has its own credit wait. Give the submitted command
++	 * one fixed second for completion, matching ath11k_install_key. */
++	deadline = getnsecuptime() + SEC_TO_NSEC(1);
++	while (!sc->install_key_done) {
++		now = getnsecuptime();
++		if (now >= deadline) {
++			qwx_key_command_failed(sc);
++			return ETIMEDOUT;
++		}
++		ret = tsleep_nsec(&sc->install_key_done, 0, "qwxinstkey",
++		    deadline - now);
++		/* A matching completion wins a simultaneous timeout. Spurious
++		 * wakeups retain the original deadline, never a fresh second. */
++		if (ret && !sc->install_key_done) {
++			qwx_key_command_failed(sc);
++			return ret == EWOULDBLOCK ? ETIMEDOUT : ret;
++		}
++	}
++	sc->install_key_pending = 0;
++	if (sc->install_key_status)
++		qwx_key_command_failed(sc);
++	return sc->install_key_status;
++}
++
++static int
++qwx_key_complete(struct qwx_softc *sc,
++    const struct wmi_vdev_install_key_complete_arg *arg)
++{
++	if (!sc->install_key_pending || sc->install_key_desynced ||
++	    sc->install_key_done || arg->vdev_id != sc->install_key_vdev_id ||
++	    arg->key_idx != sc->install_key_idx ||
++	    memcmp(arg->macaddr, sc->install_key_macaddr,
++	    IEEE80211_ADDR_LEN) != 0)
++		return 0;
++	sc->install_key_status = arg->status ==
++	    WMI_VDEV_INSTALL_KEY_COMPL_STATUS_SUCCESS ? 0 : EIO;
++	sc->install_key_done = 1;
++	wakeup(&sc->install_key_done);
++	return 1;
++}
++
+ int
+ qwx_wmi_install_key_cmd(struct qwx_softc *sc, struct qwx_vif *arvif,
+     uint8_t *macaddr, struct ieee80211_key *k, uint32_t flags,
+     int delete_key)
+ {
+-	int ret;
+ 	struct wmi_vdev_install_key_arg arg = {
+ 		.vdev_id = arvif->vdev_id,
+ 		.key_idx = k->k_id,
+@@ -849,22 +1007,7 @@
+ #endif
+ 	}
+ 
+-	sc->install_key_done = 0;
+-	ret = qwx_wmi_vdev_install_key(sc, &arg, pdev_id);
+-	if (ret)
+-		return ret;
+-
+-	while (!sc->install_key_done) {
+-		ret = tsleep_nsec(&sc->install_key_done, 0, "qwxinstkey",
+-		    SEC_TO_NSEC(1));
+-		if (ret) {
+-			printf("%s: install key timeout\n",
+-			    sc->sc_dev.dv_xname);
+-			return -1;
+-		}
+-	}
+-
+-	return sc->install_key_status;
++	return qwx_key_command(sc, &arg, pdev_id);
+ }
+ 
+ enum hal_encrypt_type
+@@ -1022,7 +1165,7 @@
+ 	splx(s);
+ }
+ 
+-void
++int
+ qwx_clear_hwkeys(struct qwx_softc *sc, struct ath11k_peer *peer)
+ {
+ 	struct qwx_vif *arvif = &sc->sc_vif;
+@@ -1041,23 +1184,14 @@
+ 	for (k_id = 0; k_id <= WMI_MAX_KEY_INDEX; k_id++) {
+ 		arg.key_idx = k_id;
+ 
+-		sc->install_key_done = 0;
+-		ret = qwx_wmi_vdev_install_key(sc, &arg, pdev_id);
++		ret = qwx_key_command(sc, &arg, pdev_id);
+ 		if (ret) {
+ 			printf("%s: delete key %d failed: error %d\n",
+ 			    sc->sc_dev.dv_xname, k_id, ret);
+-			continue;
++			return ret;
+ 		}
+-
+-		while (!sc->install_key_done) {
+-			ret = tsleep_nsec(&sc->install_key_done, 0,
+-			    "qwxinstkey", SEC_TO_NSEC(1));
+-			if (ret) {
+-				printf("%s: delete key %d timeout\n",
+-				    sc->sc_dev.dv_xname, k_id);
+-			}
+-		}
+ 	}
++	return 0;
+ }
+ 
+ void
+@@ -1131,6 +1265,11 @@
+ 	    nstate != IEEE80211_S_AUTH)
+ 		return 0;
+ 	if (ic->ic_state == IEEE80211_S_RUN) {
++        ++sc->phy_diag.run_exits;
++        sc->phy_diag.last_run_exit_ns=qwzmac_nsecuptime();
++        sc->phy_diag.last_exit_state=nstate;
++        sc->phy_diag.last_exit_arg=arg;
++		qwx_del_task(sc, sc->sc_nswq, &sc->wmm_task);
+ 		qwx_del_task(sc, systq, &sc->ba_task);
+ 		qwx_del_task(sc, systq, &sc->setkey_task);
+ 		qwx_setkey_clear(sc);
+@@ -1165,6 +1304,13 @@
+ 		return;
+ 	}
+ 
++    /* An explicit SAE join must first cancel any discovery still occupying
++     * the radio. Its completion must not select a legacy candidate. */
++    if (sc->six_join_pending && nstate==IEEE80211_S_SCAN &&
++        sc->scan.state!=ATH11K_SCAN_IDLE) {
++        qwx_scan_abort(sc);
++        if (sc->scan.state!=ATH11K_SCAN_IDLE) {err=EBUSY;goto out;}
++    }
+ 	if (ostate == IEEE80211_S_SCAN) {
+ 		if (nstate == ostate) {
+ 			if (sc->scan.state != ATH11K_SCAN_IDLE) {
+@@ -1233,6 +1379,18 @@
+ 
+ 	case IEEE80211_S_SCAN:
+ next_scan:
++        if (sc->six_join_pending) {
++            ieee80211_set_link_state(ic, LINK_STATE_DOWN);
++            ieee80211_node_cleanup(ic,ic->ic_bss);
++            ic->ic_state=IEEE80211_S_SCAN;
++            err=qwx_6_join_start(sc);
++            if (err) {
++                printf("Nfa765Wifi: SAE candidate preparation failed errno=%d\n",err);
++                /* No fallback to an Open System or WPA2 6 GHz attempt. */
++                sc->six_join_pending=0;
++            }
++            refcnt_rele_wake(&sc->task_refs);splx(s);return;
++        }
+ 		err = qwx_scan(sc, 0);
+ 		if (err)
+ 			break;
+@@ -1262,10 +1420,31 @@
+ out:
+ 	if (!test_bit(ATH11K_FLAG_CRASH_FLUSH, sc->sc_flags) &&
+ 	    (ifp->if_flags & IFF_RUNNING)) {
+-		if (err)
++		if (err) {
++            ++sc->phy_diag.state_failures;
++            sc->phy_diag.last_failed_state=nstate;
++            sc->phy_diag.last_state_errno=err;
++            sc->phy_diag.last_state_failure_ns=qwzmac_nsecuptime();
++            sc->phy_diag.last_node_flags=ic->ic_bss ? ic->ic_bss->ni_flags : 0;
++            if (nstate==IEEE80211_S_ASSOC || nstate==IEEE80211_S_RUN)
++                qwx_phy_association_failed(sc,ic->ic_bss);
+ 			task_add(systq, &sc->init_task);
+-		else
+-			sc->sc_newstate(ic, nstate, sc->ns_arg);
++        } else {
++            sc->sc_newstate(ic, nstate, sc->ns_arg);
++            if (nstate==IEEE80211_S_AUTH && ic->ic_bss->ni_rsnakms==IEEE80211_AKM_SAE) {
++                struct ieee80211_node *ni=ic->ic_bss;
++                uint64_t generation=ifp->if_qwzmac_auth_ready ?
++                    ifp->if_qwzmac_auth_ready(ifp,ic->ic_myaddr,ni->ni_bssid,
++                        ni->ni_chan->ic_freq) : 0;
++                if (generation) {
++                    ifp->if_qwzmac_auth_generation=generation;
++                    ifp->if_qwzmac_auth_frequency=ni->ni_chan->ic_freq;
++                    memcpy(ifp->if_qwzmac_auth_peer,ni->ni_bssid,6);
++                    printf("Nfa765Wifi: SAE radio ready generation=%llu frequency=%u width=20\n",
++                        (unsigned long long)generation,ni->ni_chan->ic_freq);
++                } else ieee80211_new_state(ic,IEEE80211_S_SCAN,-1);
++            }
++        }
+ 	} else if (err == 0)
+ 		sc->sc_newstate(ic, nstate, sc->ns_arg);
+ 	refcnt_rele_wake(&sc->task_refs);
+@@ -10930,12 +11109,17 @@
+ 	for (i = 0; i < sc->hw_params.tx_ring_size; i++) {
+ 		struct qwx_tx_data *tx_data = &tx_ring->data[i];
+ 
++		if (tx_data->tx_debug.packet_id)
++			qwzmac_tx_trace_failure(&sc->tx_trace,&tx_data->tx_debug,ECANCELED);
+ 		if (tx_data->map) {
++			bus_dmamap_sync(sc->sc_dmat,tx_data->map,0,tx_data->map->dm_mapsize,BUS_DMASYNC_POSTWRITE);
+ 			bus_dmamap_unload(sc->sc_dmat, tx_data->map);
+ 			bus_dmamap_destroy(sc->sc_dmat, tx_data->map);
+ 		}
+ 
+ 		m_freem(tx_data->m);
++		if (tx_data->ni)
++			ieee80211_release_node(&sc->sc_ic, tx_data->ni);
+ 	}
+ 
+ 	free(tx_ring->data, M_DEVBUF,
+@@ -12368,6 +12552,7 @@
+ 	    ether_sprintf((u_char *)peer_assoc_conf.macaddr));
+ 
+ 	sc->peer_assoc_done = 1;
++    ++sc->phy_diag.peer_assoc_confirmed;
+ 	wakeup(&sc->peer_assoc_done);
+ }
+ 
+@@ -12871,143 +13056,194 @@
+ 	return num_invalid_5ghz_rules;
+ }
+ 
++struct qwx_6_reg_parse {
++    const struct wmi_reg_chan_list_cc_ext_event *fixed;
++    const struct wmi_regulatory_ext_rule *rules;
++    size_t bytes;
++    uint32_t fixed_bytes,reason;
++};
++/* Replacing/revoking a rule set also retires an active 6 GHz session.
++ * A new connection must use a fresh candidate and the new power limits. */
++static void
++qwx_6_reg_reset(struct qwx_softc *sc)
++{
++    struct ieee80211com *ic=&sc->sc_ic;
++    qwzmac_6_reg_reset(&sc->sixghz);
++    if (ic->ic_bss && ic->ic_bss->ni_chan &&
++        ic->ic_bss->ni_chan!=IEEE80211_CHAN_ANYC &&
++        IEEE80211_IS_CHAN_6GHZ(ic->ic_bss->ni_chan) &&
++        ic->ic_state>=IEEE80211_S_AUTH && (ic->ic_if.if_flags&IFF_RUNNING)) {
++        ic->ic_bss->ni_port_valid=0;
++        ic->ic_if.if_qwzmac_auth_generation=0;
++        ic->ic_if.if_qwzmac_auth_frequency=0;
++        memset(ic->ic_if.if_qwzmac_auth_peer,0,6);
++        ieee80211_new_state(ic,IEEE80211_S_SCAN,-1);
++    }
++}
++
++static int
++qwx_6_reg_tlv(struct qwx_softc *sc, uint16_t tag, uint16_t len,
++    const void *ptr, void *data)
++{
++    struct qwx_6_reg_parse *p=data;
++    (void)sc;
++    if (tag==WMI_TAG_REG_CHAN_LIST_CC_EXT_EVENT) {
++        if (p->fixed) { p->reason=7;return EPROTO; }
++        if (len<sizeof(*p->fixed)) { p->reason=9;return EPROTO; }
++        p->fixed=ptr;p->fixed_bytes=len;
++    } else if (tag==WMI_TAG_ARRAY_STRUCT) {
++        /* Empty optional arrays cannot replace the actual rule array.
++         * Keep rejecting ambiguous duplicate nonempty rule arrays. */
++        if (!len) return 0;
++        if (p->rules) { p->reason=8;return EPROTO; }
++        p->rules=ptr;p->bytes=len;
++    }
++    return 0;
++}
+ int
+ qwx_pull_reg_chan_list_ext_update_ev(struct qwx_softc *sc, struct mbuf *m,
+     struct cur_regulatory_info *reg_info)
+ {
+-	const void **tb;
+-	const struct wmi_reg_chan_list_cc_ext_event *chan_list_event_hdr;
+-	struct wmi_regulatory_ext_rule *wmi_reg_rule;
+-	uint32_t num_2ghz_reg_rules, num_5ghz_reg_rules;
+-	uint8_t num_invalid_5ghz_ext_rules;
+-	int ret;
+-
+-	DNPRINTF(QWX_D_WMI, "%s: processing regulatory ext channel list\n",
+-	    __func__);
+-
+-	tb = qwx_wmi_tlv_parse_alloc(sc, mtod(m, void *), m->m_pkthdr.len);
+-	if (tb == NULL) {
+-		ret = ENOMEM; /* XXX allocation failure or parsing failure? */
+-		printf("%s: failed to parse tlv: %d\n", __func__, ret);
+-		return ENOMEM;
+-	}
+-
+-	chan_list_event_hdr = tb[WMI_TAG_REG_CHAN_LIST_CC_EXT_EVENT];
+-	if (!chan_list_event_hdr) {
+-		printf("%s: failed to fetch reg chan list ext update ev\n",
+-		    __func__);
+-		free(tb, M_DEVBUF, WMI_TAG_MAX * sizeof(*tb));
+-		return EPROTO;
+-	}
+-
+-	reg_info->num_2ghz_reg_rules = chan_list_event_hdr->num_2ghz_reg_rules;
+-	reg_info->num_5ghz_reg_rules = chan_list_event_hdr->num_5ghz_reg_rules;
+-
+-	if (reg_info->num_2ghz_reg_rules > MAX_REG_RULES ||
+-	    reg_info->num_5ghz_reg_rules > MAX_REG_RULES) {
+-		printf("%s: Num reg rules for 2 GHz/5 GHz exceeds max "
+-		    "limit (num_2ghz_reg_rules: %d num_5ghz_reg_rules: %d "
+-		    "max_rules: %d)\n", __func__, reg_info->num_2ghz_reg_rules,
+-		    reg_info->num_5ghz_reg_rules, MAX_REG_RULES);
+-		free(tb, M_DEVBUF, WMI_TAG_MAX * sizeof(*tb));
+-		return EINVAL;
+-	}
+-
+-	if (!(reg_info->num_2ghz_reg_rules + reg_info->num_5ghz_reg_rules)) {
+-		printf("%s: No 2 GHz/5 GHz regulatory rules available in "
+-		    "the ext event info\n", __func__);
+-		free(tb, M_DEVBUF, WMI_TAG_MAX * sizeof(*tb));
+-		return EINVAL;
+-	}
+-
+-	memcpy(reg_info->alpha2, &chan_list_event_hdr->alpha2, REG_ALPHA2_LEN);
+-	reg_info->dfs_region = chan_list_event_hdr->dfs_region;
+-	reg_info->phybitmap = chan_list_event_hdr->phybitmap;
+-	reg_info->num_phy = chan_list_event_hdr->num_phy;
+-	reg_info->phy_id = chan_list_event_hdr->phy_id;
+-	reg_info->ctry_code = chan_list_event_hdr->country_id;
+-	reg_info->reg_dmn_pair = chan_list_event_hdr->domain_code;
+-	reg_info->status_code = qwx_wmi_cc_setting_code_to_reg(
+-	    chan_list_event_hdr->status_code);
+-	reg_info->is_ext_reg_event = true;
+-
+-	reg_info->min_bw_2ghz = chan_list_event_hdr->min_bw_2ghz;
+-	reg_info->max_bw_2ghz = chan_list_event_hdr->max_bw_2ghz;
+-	reg_info->min_bw_5ghz = chan_list_event_hdr->min_bw_5ghz;
+-	reg_info->max_bw_5ghz = chan_list_event_hdr->max_bw_5ghz;
+-
+-	num_2ghz_reg_rules = reg_info->num_2ghz_reg_rules;
+-	num_5ghz_reg_rules = reg_info->num_5ghz_reg_rules;
+-
+-	DNPRINTF(QWX_D_WMI,
+-	    "%s: cc_ext %s dfs %d BW: min_2ghz %d max_2ghz %d min_5ghz %d "
+-	    "max_5ghz %d phybitmap 0x%x\n", __func__, reg_info->alpha2,
+-	    reg_info->dfs_region, reg_info->min_bw_2ghz,
+-	    reg_info->max_bw_2ghz, reg_info->min_bw_5ghz,
+-	    reg_info->max_bw_5ghz, reg_info->phybitmap);
+-
+-	DNPRINTF(QWX_D_WMI,
+-	    "%s: num_2ghz_reg_rules %d num_5ghz_reg_rules %d\n", __func__,
+-	    num_2ghz_reg_rules, num_5ghz_reg_rules);
+-
+-	wmi_reg_rule = (struct wmi_regulatory_ext_rule *)
+-	    ((uint8_t *)chan_list_event_hdr + sizeof(*chan_list_event_hdr)
+-	    + sizeof(struct wmi_tlv));
+-
+-	if (num_2ghz_reg_rules) {
+-		reg_info->reg_rules_2ghz_ptr =
+-		    qwx_create_ext_reg_rules_from_wmi(num_2ghz_reg_rules,
+-		    wmi_reg_rule);
+-		if (!reg_info->reg_rules_2ghz_ptr) {
+-			free(tb, M_DEVBUF, WMI_TAG_MAX * sizeof(*tb));
+-			printf("%s: Unable to allocate memory for "
+-			    "2 GHz rules\n", __func__);
+-			return ENOMEM;
+-		}
+-
+-		qwx_print_reg_rule(sc, "2 GHz", num_2ghz_reg_rules,
+-		    reg_info->reg_rules_2ghz_ptr);
+-	}
+-
+-	wmi_reg_rule += num_2ghz_reg_rules;
+-
+-	/*
+-	 * Firmware may include 6 GHz rules in the 5 GHz ext rule list.
+-	 * Ignore them here until the stack grows real 6 GHz support.
+-	 * XXX implement the 6 GHz regulatory rule path as well.
+-	 */
+-	num_invalid_5ghz_ext_rules = qwx_wmi_ignore_num_extra_rules(
+-	    wmi_reg_rule, num_5ghz_reg_rules);
+-	if (num_invalid_5ghz_ext_rules) {
+-		DNPRINTF(QWX_D_WMI,
+-		    "%s: cc %s 5 GHz reg rules %d from fw, %d invalid "
+-		    "5 GHz rules\n", __func__, reg_info->alpha2,
+-		    reg_info->num_5ghz_reg_rules,
+-		    num_invalid_5ghz_ext_rules);
+-		num_5ghz_reg_rules -= num_invalid_5ghz_ext_rules;
+-		reg_info->num_5ghz_reg_rules = num_5ghz_reg_rules;
+-	}
+-
+-	if (num_5ghz_reg_rules) {
+-		reg_info->reg_rules_5ghz_ptr =
+-		    qwx_create_ext_reg_rules_from_wmi(num_5ghz_reg_rules,
+-		    wmi_reg_rule);
+-		if (!reg_info->reg_rules_5ghz_ptr) {
+-			free(tb, M_DEVBUF, WMI_TAG_MAX * sizeof(*tb));
+-			printf("%s: Unable to allocate memory for "
+-			    "5 GHz rules\n", __func__);
+-			return ENOMEM;
+-		}
+-
+-		qwx_print_reg_rule(sc, "5 GHz", num_5ghz_reg_rules,
+-		    reg_info->reg_rules_5ghz_ptr);
+-	}
+-
+-	DNPRINTF(QWX_D_WMI, "%s: processed regulatory ext channel list\n",
+-	    __func__);
+-
+-	free(tb, M_DEVBUF, WMI_TAG_MAX * sizeof(*tb));
+-	return 0;
++    struct qwx_6_reg_parse p={0};
++    const struct wmi_reg_chan_list_cc_ext_event *e;
++    struct qwzmac_6_reg_debug *d=&sc->sixghz.reg;
++    uint32_t ap[3],client[3][2];size_t offset,total;
++    int ret=qwx_wmi_tlv_iter(sc,mtod(m,void *),m->m_pkthdr.len,qwx_6_reg_tlv,&p);
++    ++sc->sixghz.reg_events;
++    memset(d,0,sizeof(*d));d->event_bytes=m->m_pkthdr.len;
++    d->fixed_bytes=p.fixed_bytes;d->rule_bytes=p.bytes;
++    d->error=ret;d->reason=p.reason;
++    if (p.fixed) {
++        d->client_type=p.fixed->client_type;d->phy_id=p.fixed->phy_id;
++        d->status=p.fixed->status_code;d->alpha2=p.fixed->alpha2;
++        d->n2=p.fixed->num_2ghz_reg_rules;d->n5=p.fixed->num_5ghz_reg_rules;
++        d->ap_lpi=p.fixed->num_6ghz_reg_rules_ap_lpi;
++        for (unsigned j=0;j<2;++j) d->client_lpi[j]=p.fixed->num_6ghz_reg_rules_client_lpi[j];
++    }
++    if (ret) {if (!d->reason)d->reason=1;goto bad;}
++    if (!p.fixed) {d->reason=2;goto bad;}
++    if (!p.rules) {d->reason=3;goto bad;}
++    e=p.fixed;
++    ap[0]=e->num_6ghz_reg_rules_ap_lpi;ap[1]=e->num_6ghz_reg_rules_ap_sp;
++    ap[2]=e->num_6ghz_reg_rules_ap_vlp;
++    for (unsigned i=0;i<2;++i) {
++        client[0][i]=e->num_6ghz_reg_rules_client_lpi[i];
++        client[1][i]=e->num_6ghz_reg_rules_client_sp[i];
++        client[2][i]=e->num_6ghz_reg_rules_client_vlp[i];
++    }
++    if (!qwzmac_6_layout(e->num_2ghz_reg_rules,e->num_5ghz_reg_rules,
++        ap,client,e->client_type,p.bytes,sizeof(*p.rules),&offset,&total)) {d->reason=4;goto bad;}
++    for (size_t i=0;i<total;++i) {
++        uint32_t h=p.rules[i].tlv_header;
++        /* Captured WCN6855 0x11088c35 EXT events retain legacy rule tag
++         * 0x260 with the full 16-byte extended payload (including PSD).
++         * ath11k v6.6 consumes this fixed-size extended record without a
++         * nested-tag equality check. Accept these two known tags only;
++         * the extended payload length/array bounds remain mandatory. */
++        unsigned tag=FIELD_GET(WMI_TLV_TAG,h);
++        if (tag!=WMI_TAG_REGULATORY_RULE_EXT_STRUCT &&
++            tag!=WMI_TAG_REGULATORY_RULE_STRUCT) {
++            d->reason=5;d->rule_index=i;d->rule_header=h;goto bad;
++        }
++        if (FIELD_GET(WMI_TLV_LEN,h)!=sizeof(*p.rules)-TLV_HDR_SIZE) {
++            d->reason=6;d->rule_index=i;d->rule_header=h;goto bad;
++        }
++    }
++    memcpy(reg_info->alpha2,&e->alpha2,REG_ALPHA2_LEN);
++    reg_info->status_code=qwx_wmi_cc_setting_code_to_reg(e->status_code);
++    reg_info->dfs_region=e->dfs_region;reg_info->phybitmap=e->phybitmap;
++    reg_info->num_phy=e->num_phy;reg_info->phy_id=e->phy_id;
++    reg_info->ctry_code=e->country_id;reg_info->reg_dmn_pair=e->domain_code;
++    reg_info->is_ext_reg_event=true;
++    reg_info->min_bw_2ghz=e->min_bw_2ghz;reg_info->max_bw_2ghz=e->max_bw_2ghz;
++    reg_info->min_bw_5ghz=e->min_bw_5ghz;reg_info->max_bw_5ghz=e->max_bw_5ghz;
++    if (e->num_2ghz_reg_rules) {
++        reg_info->num_2ghz_reg_rules=e->num_2ghz_reg_rules;
++        reg_info->reg_rules_2ghz_ptr=qwx_create_ext_reg_rules_from_wmi(
++            e->num_2ghz_reg_rules,(struct wmi_regulatory_ext_rule *)p.rules);
++        if (!reg_info->reg_rules_2ghz_ptr) return ENOMEM;
++    }
++    /* Compact legacy rules rather than assuming extra 6GHz rules are last. */
++    if (e->num_5ghz_reg_rules) {
++        struct cur_reg_rule *all=qwx_create_ext_reg_rules_from_wmi(
++            e->num_5ghz_reg_rules,(struct wmi_regulatory_ext_rule *)p.rules+e->num_2ghz_reg_rules);
++        if (!all) return ENOMEM;
++        reg_info->reg_rules_5ghz_ptr=all;
++        reg_info->num_5ghz_reg_rules=e->num_5ghz_reg_rules;
++        /* Mark out-of-band entries disabled; keep allocation count for free. */
++        for (unsigned i=0;i<e->num_5ghz_reg_rules;++i)
++            if (all[i].start_freq>=ATH11K_MIN_6G_FREQ) all[i].flags|=REGULATORY_CHAN_DISABLED;
++    }
++    if (reg_info->status_code==REG_SET_CC_STATUS_PASS && e->phy_id==0) {
++        qwx_6_reg_reset(sc);
++        /* Preserve all three client regulatory classes. Rules are selected
++         * using the observed AP HE operation; no AP-list TX fallback. */
++        size_t ci=e->num_2ghz_reg_rules+e->num_5ghz_reg_rules+ap[0]+ap[1]+ap[2];
++        const unsigned maxbw[3][2]={
++            {e->max_bw_6ghz_client_lpi[0],e->max_bw_6ghz_client_lpi[1]},
++            {e->max_bw_6ghz_client_sp[0],e->max_bw_6ghz_client_sp[1]},
++            {e->max_bw_6ghz_client_vlp[0],e->max_bw_6ghz_client_vlp[1]}};
++        for (unsigned a=0;a<3;++a) for (unsigned t=0;t<2;++t) {
++            for (unsigned j=0;j<client[a][t];++j) {
++                const struct wmi_regulatory_ext_rule *r=&p.rules[ci+j];
++                if (e->client_type==t) qwzmac_6_tx_add(&sc->sixghz,a,
++                    FIELD_GET(REG_RULE_START_FREQ,r->freq_info),
++                    FIELD_GET(REG_RULE_END_FREQ,r->freq_info),
++                    MIN(FIELD_GET(REG_RULE_MAX_BW,r->bw_pwr_info),maxbw[a][t]),
++                    FIELD_GET(REG_RULE_FLAGS,r->flag_info),
++                    FIELD_GET(REG_RULE_REG_PWR,r->bw_pwr_info),
++                    FIELD_GET(REG_RULE_ANT_GAIN,r->bw_pwr_info),
++                    FIELD_GET(REG_RULE_PSD_INFO,r->psd_power_info),
++                    (int8_t)FIELD_GET(REG_RULE_PSD_EIRP,r->psd_power_info));
++            }
++            ci+=client[a][t];
++        }
++        /* Linux v6.6 builds discovery from Indoor AP rules. Restrict these
++         * further by client rules when supplied. This receive-only fallback
++         * never grants permission for association/transmission. */
++        unsigned nc=e->client_type<2 ? client[0][e->client_type] : 0;
++        for (unsigned a=0;qwzmac_6_scan_enabled && a<ap[0];++a) for (unsigned i=0;i<(nc?nc:1);++i) {
++            const struct wmi_regulatory_ext_rule *w=p.rules+e->num_2ghz_reg_rules+e->num_5ghz_reg_rules+a;
++            const struct wmi_regulatory_ext_rule *c=nc ? p.rules+offset+i : w;
++            unsigned lo=MAX(FIELD_GET(REG_RULE_START_FREQ,w->freq_info),FIELD_GET(REG_RULE_START_FREQ,c->freq_info));
++            unsigned hi=MIN(FIELD_GET(REG_RULE_END_FREQ,w->freq_info),FIELD_GET(REG_RULE_END_FREQ,c->freq_info));
++            unsigned bw=MIN(FIELD_GET(REG_RULE_MAX_BW,w->bw_pwr_info),FIELD_GET(REG_RULE_MAX_BW,c->bw_pwr_info));
++            bw=MIN(bw,e->max_bw_6ghz_ap_lpi);
++            if (nc) bw=MIN(bw,e->max_bw_6ghz_client_lpi[e->client_type]);
++            qwzmac_6_add_rule(&sc->sixghz,lo,hi,bw,
++                (FIELD_GET(REG_RULE_FLAGS,w->flag_info)|FIELD_GET(REG_RULE_FLAGS,c->flag_info))&REGULATORY_CHAN_DISABLED,
++                MIN(FIELD_GET(REG_RULE_REG_PWR,w->bw_pwr_info),FIELD_GET(REG_RULE_REG_PWR,c->bw_pwr_info)),
++                MIN(FIELD_GET(REG_RULE_ANT_GAIN,w->bw_pwr_info),FIELD_GET(REG_RULE_ANT_GAIN,c->bw_pwr_info)));
++        }
++        printf("Nfa765Wifi: 6GHz regulatory cc=%c%c client=%u rules=%u passive_channels=%u\n",
++            reg_info->alpha2[0],reg_info->alpha2[1],e->client_type,
++            nc,sc->sixghz.count);
++    }
++    return 0;
++bad:
++    ++sc->sixghz.reg_errors;
++    /* This sidecar belongs to phy0. A rejected known phy1 event cannot
++     * revoke a previously accepted phy0 receive table. Unknown/phy0
++     * malformed events still clear it. */
++    if (!p.fixed || p.fixed->phy_id!=1)
++        qwx_6_reg_reset(sc);
++    printf("Nfa765Wifi: rejected 6GHz regulatory event reason=%u errno=%u len=%u fixed=%u rules=%u phy=%u client=%u n2=%u n5=%u ap_lpi=%u client_lpi=%u/%u rule=%u header=%08x\n",
++        d->reason,d->error,d->event_bytes,d->fixed_bytes,d->rule_bytes,d->phy_id,
++        d->client_type,d->n2,d->n5,d->ap_lpi,d->client_lpi[0],d->client_lpi[1],d->rule_index,d->rule_header);
++    /* Regulatory events contain country/rules, never connection credentials.
++     * Capture bounded wire bytes so a firmware schema mismatch is replayable.
++     * Four events per attachment; no RX-frame dumps or unlimited logging. */
++    if (sc->sixghz.reg_dump_count<4) {
++        ++sc->sixghz.reg_dump_count;
++        const uint8_t *raw=mtod(m,const uint8_t *);
++        size_t limit=MIN((size_t)m->m_len,(size_t)2048);
++        for (size_t pos=0;pos<limit;pos+=32) {
++            char hex[65];size_t count=MIN(limit-pos,(size_t)32);
++            for (size_t j=0;j<count;++j) snprintf(hex+2*j,3,"%02x",raw[pos+j]);
++            printf("Nfa765Wifi: reg-wire offset=%zu bytes=%s\n",pos,hex);
++        }
++    }
++    return EPROTO;
+ }
+ 
+ void
+@@ -13019,6 +13255,15 @@
+ 	int i, chnum;
+ 	uint16_t freq;
+ 
++    /* A new rule set replaces that band. Don't retain stale wide channels
++     * after a more restrictive event; an absent band is updated separately. */
++    for (unsigned ch=1;ch<=IEEE80211_CHAN_MAX;++ch) {
++        struct ieee80211_channel *c=&ic->ic_channels[ch];
++        if ((reg_info->num_2ghz_reg_rules && IEEE80211_IS_CHAN_2GHZ(c)) ||
++            (reg_info->num_5ghz_reg_rules && IEEE80211_IS_CHAN_5GHZ(c)))
++            c->ic_freq=c->ic_flags=c->ic_xflags=0;
++    }
++
+ 	for (i = 0; i < reg_info->num_2ghz_reg_rules; i++) {
+ 		rule = &reg_info->reg_rules_2ghz_ptr[i];
+ 		if (rule->start_freq < 2402 ||
+@@ -13037,11 +13282,12 @@
+ 			    "channel %u\n", __func__, freq, chnum);
+ 			continue;
+ 		}
+-		while (freq <= rule->end_freq && chnum <= 14) {
++		while (freq + 10 <= rule->end_freq && chnum <= 14) {
+ 			chan = &ic->ic_channels[chnum];
+ 			if (rule->flags & REGULATORY_CHAN_DISABLED) {
+ 				chan->ic_freq = 0;
+ 				chan->ic_flags = 0;
++                chan->ic_xflags = 0;
+ 			} else {
+ 				chan->ic_freq = freq;
+ 				chan->ic_flags = IEEE80211_CHAN_CCK |
+@@ -13049,8 +13295,15 @@
+ 				    IEEE80211_CHAN_DYN |
+ 				    IEEE80211_CHAN_2GHZ |
+ 				    IEEE80211_CHAN_HT;
+-				if (!(rule->flags & REGULATORY_CHAN_NO_HT40))
+-					chan->ic_flags |= IEEE80211_CHAN_40MHZ;
++                chan->ic_xflags = 0;
++                if (rule->max_bw >= 40 && !(rule->flags & REGULATORY_CHAN_NO_HT40))
++                    chan->ic_flags |= IEEE80211_CHAN_40MHZ;
++                if (IEEE80211_IS_CHAN_5GHZ(chan)) {
++                    if (rule->max_bw >= 80 && !(rule->flags & REGULATORY_CHAN_NO_80MHZ))
++                        chan->ic_xflags |= IEEE80211_CHANX_80MHZ;
++                    if (rule->max_bw >= 160 && !(rule->flags & REGULATORY_CHAN_NO_160MHZ))
++                        chan->ic_xflags |= IEEE80211_CHANX_160MHZ;
++                }
+ 			}
+ 			chnum++;
+ 			freq = ieee80211_ieee2mhz(chnum, IEEE80211_CHAN_2GHZ);
+@@ -13075,19 +13328,27 @@
+ 			    "channel %u\n", __func__, freq, chnum);
+ 			continue;
+ 		}
+-		while (freq <= rule->end_freq && freq <= 5885 &&
++		while (freq + 10 <= rule->end_freq && freq <= 5885 &&
+ 		    chnum <= IEEE80211_CHAN_MAX) {
+ 			chan = &ic->ic_channels[chnum];
+ 			if (rule->flags & (REGULATORY_CHAN_DISABLED |
+ 			    REGULATORY_CHAN_NO_OFDM)) {
+ 				chan->ic_freq = 0;
+ 				chan->ic_flags = 0;
++                chan->ic_xflags = 0;
+ 			} else {
+ 				chan->ic_freq = freq;
+ 				chan->ic_flags = IEEE80211_CHAN_A |
+ 				    IEEE80211_CHAN_HT;
+-				if (!(rule->flags & REGULATORY_CHAN_NO_HT40))
+-					chan->ic_flags |= IEEE80211_CHAN_40MHZ;
++                chan->ic_xflags = 0;
++                if (rule->max_bw >= 40 && !(rule->flags & REGULATORY_CHAN_NO_HT40))
++                    chan->ic_flags |= IEEE80211_CHAN_40MHZ;
++                if (IEEE80211_IS_CHAN_5GHZ(chan)) {
++                    if (rule->max_bw >= 80 && !(rule->flags & REGULATORY_CHAN_NO_80MHZ))
++                        chan->ic_xflags |= IEEE80211_CHANX_80MHZ;
++                    if (rule->max_bw >= 160 && !(rule->flags & REGULATORY_CHAN_NO_160MHZ))
++                        chan->ic_xflags |= IEEE80211_CHANX_160MHZ;
++                }
+ 				if (rule->flags & (REGULATORY_CHAN_RADAR |
+ 				    REGULATORY_CHAN_NO_IR |
+ 				    REGULATORY_CHAN_INDOOR_ONLY)) {
+@@ -13099,6 +13360,8 @@
+ 			freq = ieee80211_ieee2mhz(chnum, IEEE80211_CHAN_5GHZ);
+ 		}
+ 	}
++    qwx_phy_reg_channels(sc, reg_info);
++    qwx_phy_setup_channels(sc);
+ }
+ 
+ /*
+@@ -13201,6 +13464,10 @@
+ 		goto mem_free;
+ 	}
+ 
++    if (id==WMI_REG_CHAN_LIST_CC_ID) {
++        qwx_6_reg_reset(sc);
++        printf("Nfa765Wifi: legacy regulatory event; 6GHz discovery unavailable\n");
++    }
+ 	qwx_init_channels(sc, reg_info);
+ #if 0
+ 	pdev_idx = reg_info->phy_id;
+@@ -13448,6 +13715,15 @@
+ 		break;
+ 	case ATH11K_SCAN_RUNNING:
+ 	case ATH11K_SCAN_ABORTING:
++#ifdef QWZMAC
++        struct ifnet *ifp = &sc->sc_ic.ic_if;
++        if (!sc->scan.is_roc && ifp->if_qwzmac_scan_active) {
++            ifp->if_qwzmac_scan_done = ifp->if_qwzmac_scan_active;
++            ifp->if_qwzmac_scan_done_error = sc->scan.state == ATH11K_SCAN_ABORTING ? ECANCELED : ifp->if_qwzmac_scan_error;
++            ifp->if_qwzmac_scan_active = 0;
++            ifp->if_qwzmac_scan_generation++;
++        }
++#endif
+ 		qwx_mac_scan_finish(sc);
+ 		break;
+ 	}
+@@ -13488,7 +13764,7 @@
+ 		break;
+ 	case ATH11K_SCAN_RUNNING:
+ 	case ATH11K_SCAN_ABORTING:
+-		sc->scan_channel = ieee80211_mhz2ieee(freq, 0);
++		sc->scan_channel = qwzmac_6_number(freq) ? 0 : ieee80211_mhz2ieee(freq, 0);
+ #if 0
+ 		if (ar->scan.is_roc && ar->scan.roc_freq == freq)
+ 			complete(&ar->scan.on_channel);
+@@ -13542,6 +13818,14 @@
+ 	    scan_ev.scan_req_id, scan_ev.scan_id, scan_ev.vdev_id,
+ 	    qwx_scan_state_str(sc->scan.state), sc->scan.state);
+ 
++#ifdef QWZMAC
++ if (scan_ev.event_type == WMI_SCAN_EVENT_STARTED)
++  sc->sc_ic.ic_if.if_qwzmac_scan_error = 0;
++ else if (scan_ev.event_type == WMI_SCAN_EVENT_COMPLETED)
++  sc->sc_ic.ic_if.if_qwzmac_scan_error = scan_ev.reason == WMI_SCAN_REASON_COMPLETED ? 0 : EIO;
++ else if (scan_ev.event_type == WMI_SCAN_EVENT_START_FAILED || scan_ev.event_type == WMI_SCAN_EVENT_DEQUEUED)
++  sc->sc_ic.ic_if.if_qwzmac_scan_error = EIO;
++#endif
+ 	switch (scan_ev.event_type) {
+ 	case WMI_SCAN_EVENT_STARTED:
+ 		qwx_wmi_event_scan_started(sc);
+@@ -13793,6 +14077,21 @@
+ 		return;
+ 	}
+ 
++    /* Metadata only: no authentication payload, PMK or key material. */
++    if (qwzmac_6_number(rx_ev.chan_freq) && m->m_len>=24 &&
++        (mtod(m,const uint8_t *)[0]==IEEE80211_FC0_SUBTYPE_ASSOC_RESP ||
++         mtod(m,const uint8_t *)[0]==IEEE80211_FC0_SUBTYPE_REASSOC_RESP ||
++         mtod(m,const uint8_t *)[0]==IEEE80211_FC0_SUBTYPE_DEAUTH ||
++         mtod(m,const uint8_t *)[0]==IEEE80211_FC0_SUBTYPE_DISASSOC)) {
++        const uint8_t *f=mtod(m,const uint8_t *);
++        struct ieee80211_node *bss=ic->ic_bss;
++        printf("Nfa765Wifi: ASSOC6 RX subtype=0x%x freq=%u bytes=%u fw_status=0x%x state=%u bssid_match=%u receiver_match=%u code=%u\n",
++            f[0],rx_ev.chan_freq,m->m_len,rx_ev.status,ic->ic_state,
++            bss && !memcmp(f+16,bss->ni_bssid,6),
++            !memcmp(f+4,ic->ic_myaddr,6),
++            m->m_len>=30 && (f[0]==0x10 || f[0]==0x30) ? (f[26]|f[27]<<8) :
++            m->m_len>=26 ? (f[24]|f[25]<<8) : 65535);
++    }
+ 	memset(&rxi, 0, sizeof(rxi));
+ 
+ 	DNPRINTF(QWX_D_MGMT, "%s: event mgmt rx status %08x\n", __func__,
+@@ -13820,6 +14119,36 @@
+ 		goto exit;
+ 	}
+ 
++    /* Validate the real RX frequency before passing SAE frames to the
++     * broker. It performs exact receiver/transmitter/BSSID/body validation.
++     * Authentication is deliberately not processed by Open System auth. */
++    if (m->m_len >= sizeof(struct ieee80211_frame) &&
++        mtod(m, const uint8_t *)[0] == IEEE80211_FC0_SUBTYPE_AUTH &&
++        ifp->if_qwzmac_auth_generation &&
++        ifp->if_qwzmac_auth_frequency == rx_ev.chan_freq &&
++        ifp->if_qwzmac_auth_rx) {
++        ifp->if_qwzmac_auth_rx(ifp, ifp->if_qwzmac_auth_generation,
++            rx_ev.chan_freq, mtod(m, const uint8_t *), m->m_len);
++        m_freem(m); goto exit;
++    }
++	if (qwzmac_6_number(rx_ev.chan_freq)) {
++        if (qwzmac_6_observe(&sc->sixghz, ifp->if_qwzmac_scan_active,
++            rx_ev.chan_freq, mtod(m, const uint8_t *), m->m_len,
++            rx_ev.snr + ATH11K_DEFAULT_NOISE_FLOOR,
++            &ifp->if_qwzmac_scan_request))
++            qwzmac_6_cache_observation(&sc->sixghz, rx_ev.chan_freq,
++                mtod(m, const uint8_t *)+16, qwzmac_nsecuptime()/1000000U);
++        struct ieee80211_node *bss=ic->ic_bss;
++        if (!bss || !bss->ni_chan || bss->ni_chan==IEEE80211_CHAN_ANYC ||
++            !IEEE80211_IS_CHAN_6GHZ(bss->ni_chan) || ic->ic_state<IEEE80211_S_AUTH ||
++            bss->ni_chan->ic_freq!=rx_ev.chan_freq ||
++            m->m_len<sizeof(struct ieee80211_frame) ||
++            memcmp(mtod(m,const uint8_t *)+16,bss->ni_bssid,6) ||
++            mtod(m,const uint8_t *)[0]==IEEE80211_FC0_SUBTYPE_AUTH) {
++            m_freem(m);goto exit;
++        }
++    }
++    rxi.rxi_freq=rx_ev.chan_freq;
+ 	rxi.rxi_chan = rx_ev.channel;
+ 	rxi.rxi_rssi = rx_ev.snr + ATH11K_DEFAULT_NOISE_FLOOR;
+ #if 0
+@@ -13936,19 +14265,43 @@
+ 	struct ifnet *ifp = &ic->ic_if;
+ 	struct qwx_tx_data *tx_data;
+ 
+-	if (tx_compl_param->desc_id >= nitems(arvif->txmgmt.data)) {
+-		printf("%s: received mgmt tx compl for invalid buf_id: %d\n",
+-		    sc->sc_dev.dv_xname, tx_compl_param->desc_id);
+-		return;
+-	}
++    uint32_t cookie=tx_compl_param->desc_id;
++    unsigned slot=cookie&7;
++    _Static_assert(nitems(arvif->txmgmt.data)==8,"SAE WMI cookie slot bits");
++    if (cookie >= nitems(sc->auth_tx_ids)) {
++        printf("%s: mgmt completion invalid id=%u status=%u\n",
++            sc->sc_dev.dv_xname,cookie,tx_compl_param->status);
++        return;
++    }
++    if (cookie >= 8) {
++        if (sc->auth_tx_ids[cookie] == 2) {
++            sc->auth_tx_ids[cookie] = 0;
++            printf("Nfa765Wifi: retired SAE completion id=%u status=%u\n",
++                cookie,tx_compl_param->status);
++            return;
++        }
++        if (sc->auth_tx_ids[cookie] != 1) return;
++    }
+ 
+-	tx_data = &arvif->txmgmt.data[tx_compl_param->desc_id];
++	tx_data = &arvif->txmgmt.data[slot];
++    if (tx_data->mgmt_cookie!=cookie) return; /* late completion after slot reuse */
+ 	if (tx_data->m == NULL) {
+ 		printf("%s: received mgmt tx compl for invalid buf_id: %d\n",
+ 		    sc->sc_dev.dv_xname, tx_compl_param->desc_id);
+ 		return;
+ 	}
+ 
++    if (!tx_data->auth_generation && tx_data->ni &&
++        tx_data->ni->ni_chan && tx_data->ni->ni_chan!=IEEE80211_CHAN_ANYC &&
++        IEEE80211_IS_CHAN_6GHZ(tx_data->ni->ni_chan) && tx_data->m->m_len>=24) {
++        unsigned subtype=mtod(tx_data->m,const uint8_t *)[0];
++        if (subtype==IEEE80211_FC0_SUBTYPE_ASSOC_REQ ||
++            subtype==IEEE80211_FC0_SUBTYPE_REASSOC_REQ)
++            printf("Nfa765Wifi: ASSOC6 WMI completion id=%u status=%u ack_rssi=%u\n",
++                cookie,tx_compl_param->status,tx_compl_param->ack_rssi);
++    }
++    bus_dmamap_sync(sc->sc_dmat,tx_data->map,0,
++        tx_data->map->dm_mapsize,BUS_DMASYNC_POSTWRITE);
+ 	bus_dmamap_unload(sc->sc_dmat, tx_data->map);
+ 	m_freem(tx_data->m);
+ 	tx_data->m = NULL;
+@@ -13962,6 +14315,13 @@
+ 			wakeup(&arvif->txmgmt.queued);
+ 	}
+ 
++    if (cookie >= 8) {
++        sc->auth_tx_ids[cookie] = 0;
++        printf("Nfa765Wifi: SAE WMI completion id=%u generation=%llu ticket=%u status=%u\n",
++            cookie,(unsigned long long)tx_data->auth_generation,
++            tx_data->auth_ticket,tx_compl_param->status);
++    }
++    qwx_auth_mgmt_done(sc, tx_data, tx_compl_param->status == 0);
+ 	if (tx_compl_param->status != 0)
+ 		ifp->if_oerrors++;
+ 
+@@ -14029,6 +14389,7 @@
+ qwx_mac_handle_beacon_miss(struct qwx_softc *sc, uint32_t vdev_id)
+ {
+ 	struct ieee80211com *ic = &sc->sc_ic;
++    ++sc->phy_diag.beacon_misses;
+ 
+ 	if ((ic->ic_opmode != IEEE80211_M_STA) ||
+ 	    (ic->ic_state != IEEE80211_S_RUN))
+@@ -14132,7 +14493,8 @@
+ 	    ether_sprintf((u_char *)install_key_compl.macaddr),
+ 	    install_key_compl.status);
+ 
+-	sc->install_key_status = 0;
++	if (!qwx_key_complete(sc, &install_key_compl))
++		return;
+ 
+ 	if (install_key_compl.status !=
+ 	    WMI_VDEV_INSTALL_KEY_COMPL_STATUS_SUCCESS) {
+@@ -14140,11 +14502,7 @@
+ 		    sc->sc_dev.dv_xname,
+ 		    ether_sprintf((u_char *)install_key_compl.macaddr),
+ 		    install_key_compl.status);
+-		sc->install_key_status = install_key_compl.status;
+ 	}
+-
+-	sc->install_key_done = 1;
+-	wakeup(&sc->install_key_done);
+ }
+ 
+ int
+@@ -14187,6 +14545,14 @@
+ 	sc->completed_11d_scan = 1;
+ 	wakeup(&sc->completed_11d_scan);
+ 
++	/* Like ath11k's user-regdom policy, a late 11d completion may finish
++	 * discovery but must not enqueue a competing country command. The
++	 * firmware's actual regulatory events are still always processed. */
++	if (sc->regdom_set_by_user) {
++		printf("Nfa765Wifi: 11d country hint %c%c skipped; explicit CountryName active\n",
++		    sc->new_alpha2[0],sc->new_alpha2[1]);
++		return 0;
++	}
+ 	qwx_add_task(sc, systq, &sc->set_cc_task);
+ 
+ 	return 0;
+@@ -14563,21 +14929,23 @@
+ int
+ qwx_htc_send(struct qwx_htc *htc, enum ath11k_htc_ep_id eid, struct mbuf *m)
+ {
+-	struct qwx_htc_ep *ep = &htc->endpoint[eid];
++	struct qwx_htc_ep *ep;
+ 	struct qwx_softc *sc = htc->sc;
+-	struct qwx_ce_pipe *pipe = &sc->ce.ce_pipe[ep->ul_pipe_id];
++	struct qwx_ce_pipe *pipe;
+ 	void *ctx;
+ 	struct qwx_tx_data *tx_data;
+ 	int credits = 0;
+ 	int ret;
+-	int credit_flow_enabled = (sc->hw_params.credit_flow &&
+-	    ep->tx_credit_flow_enabled);
++	int credit_flow_enabled;
+ 
+-	if (eid >= ATH11K_HTC_EP_COUNT) {
++	if ((unsigned)eid >= ATH11K_HTC_EP_COUNT) {
+ 		printf("%s: Invalid endpoint id: %d\n", __func__, eid);
+ 		return ENOENT;
+ 	}
+ 
++	ep = &htc->endpoint[eid];
++	pipe = &sc->ce.ce_pipe[ep->ul_pipe_id];
++	credit_flow_enabled = sc->hw_params.credit_flow && ep->tx_credit_flow_enabled;
+ 	if (credit_flow_enabled) {
+ 		credits = howmany(m->m_pkthdr.len, htc->target_credit_size);
+ #ifdef notyet
+@@ -14612,8 +14980,7 @@
+ 	if (ret) {
+ 		printf("%s: can't map mbuf (error %d)\n",
+ 		    sc->sc_dev.dv_xname, ret);
+-		if (ret != ENOBUFS)
+-			m_freem(m);
++		/* Caller retains ownership on every failure. */
+ 		goto err_credits;
+ 	}
+ 
+@@ -14632,9 +14999,12 @@
+ 			DNPRINTF(QWX_D_HTC, "\n");
+ 	}
+ #endif
++	tx_data->m = m; /* completion/reset owns a successful submission */
+ 	ret = qwx_ce_send(htc->sc, m, ep->ul_pipe_id, ep->eid);
+-	if (ret)
++	if (ret) {
++		tx_data->m = NULL;
+ 		goto err_unmap;
++	}
+ 
+ 	return 0;
+ 
+@@ -14732,8 +15102,7 @@
+ 
+ 	status = qwx_htc_send(htc, ATH11K_HTC_EP_0, m);
+ 	if (status) {
+-		if (status != ENOBUFS)
+-			m_freem(m);
++		m_freem(m);
+ 		return status;
+ 	}
+ 
+@@ -15178,6 +15547,9 @@
+ 		qwx_peer_map_event(sc, vdev_id, peer_id, mac_addr, ast_hash,
+ 		    hw_peer_id);
+ 		break;
++	case HTT_T2H_MSG_TYPE_PPDU_STATS_IND:
++		qwx_phy_ppdu(sc, m);
++		break;
+ 	case HTT_T2H_MSG_TYPE_PEER_UNMAP:
+ 	case HTT_T2H_MSG_TYPE_PEER_UNMAP2:
+ 		peer_id = FIELD_GET(HTT_T2H_PEER_UNMAP_INFO_PEER_ID,
+@@ -15454,17 +15826,40 @@
+ int
+ qwx_next_free_rxbuf_idx(struct dp_rxdma_ring *rx_ring)
+ {
+-	int i, idx;
++	int i, bit, limit;
+ 
+-	for (i = 0; i < nitems(rx_ring->freemap); i++) {
+-		idx = ffs(rx_ring->freemap[i]);
+-		if (idx > 0)
+-			return ((idx - 1) + (i * 8));
++	/* A freed/omitted RX ring has no entries even if its bitmap is 0xff.
++	 * Padding bits in the fixed-size bitmap never name allocated buffers. */
++	if (rx_ring->rx_data == NULL || rx_ring->bufs_max <= 0 ||
++	    rx_ring->bufs_max > (int)(sizeof(rx_ring->freemap) * 8))
++		return -1;
++	limit = howmany(rx_ring->bufs_max, 8);
++	for (i = 0; i < limit; i++) {
++		bit = ffs(rx_ring->freemap[i]);
++		if (bit > 0) {
++			int idx = (bit - 1) + i * 8;
++			return idx < rx_ring->bufs_max ? idx : -1;
++		}
+ 	}
+-
+ 	return -1;
+ }
+ 
++/* Optional monitor rings remain unallocated in this port. Check ownership
++ * BEFORE resolving a zero default ring_id, which would alias another SRNG.
++ * Also covers partial setup and teardown while IRQs/timers are draining. */
++static int
++qwx_dp_rxdma_ring_ready(struct qwx_softc *sc, struct dp_rxdma_ring *rx_ring)
++{
++	struct dp_srng *ring = &rx_ring->refill_buf_ring;
++
++	if (rx_ring->rx_data == NULL || rx_ring->bufs_max <= 0 ||
++	    rx_ring->bufs_max > (int)(sizeof(rx_ring->freemap) * 8) ||
++	    ring->mem == NULL || ring->vaddr == NULL || ring->size <= 0 ||
++	    ring->ring_id >= nitems(sc->hal.srng_list))
++		return 0;
++	return sc->hal.srng_list[ring->ring_id].initialized != 0;
++}
++
+ int
+ qwx_dp_rxbufs_replenish(struct qwx_softc *sc, int mac_id,
+     struct dp_rxdma_ring *rx_ring, int req_entries,
+@@ -15480,6 +15875,9 @@
+ 	uint64_t paddr;
+ 	struct qwx_rx_data *rx_data;
+ 
++	if (!qwx_dp_rxdma_ring_ready(sc, rx_ring))
++		return 0;
++
+ 	req_entries = MIN(req_entries, rx_ring->bufs_max);
+ 
+ 	srng = &sc->hal.srng_list[rx_ring->refill_buf_ring.ring_id];
+@@ -15494,6 +15892,7 @@
+ 
+ 	req_entries = MIN(num_free, req_entries);
+ 	num_remain = req_entries;
++    sc->flow_diag.rx_refill_requested+=req_entries;
+ 
+ 	while (num_remain > 0) {
+ 		const size_t size = DP_RX_BUFFER_SIZE;
+@@ -15503,7 +15902,8 @@
+ 			break;
+ 
+ 		rx_data = &rx_ring->rx_data[idx];
+-		KASSERT(rx_data->map);
++		if (rx_data->map == NULL || rx_data->m != NULL)
++			break;
+ 
+ 		m = m_gethdr(M_DONTWAIT, MT_DATA);
+ 		if (m == NULL)
+@@ -15538,6 +15938,7 @@
+ 
+ 		clrbit(rx_ring->freemap, idx);
+ 		num_remain--;
++        ++sc->flow_diag.rx_refill_posted;
+ 
+ 		paddr = rx_data->map->dm_segs[0].ds_addr;
+ 		qwx_hal_rx_buf_addr_info_set(desc, paddr, cookie, mgr);
+@@ -15547,11 +15948,13 @@
+ #ifdef notyet
+ 	spin_unlock_bh(&srng->lock);
+ #endif
++    if (num_remain) ++sc->flow_diag.rx_refill_shortfalls;
+ 	return 0;
+ 
+ fail_dma_unmap:
+ 	bus_dmamap_unload(sc->sc_dmat, rx_data->map);
+ fail_free_mbuf:
++    ++sc->flow_diag.rx_refill_shortfalls;
+ 	m_free(m);
+ 
+ 	qwx_hal_srng_access_end(sc, srng);
+@@ -16178,6 +16581,7 @@
+ qwx_dp_tx_status_parse(struct qwx_softc *sc, struct hal_wbm_release_ring *desc,
+     struct hal_tx_status *ts)
+ {
++	memset(ts, 0, sizeof(*ts));
+ 	ts->buf_rel_source = FIELD_GET(HAL_WBM_RELEASE_INFO0_REL_SRC_MODULE,
+ 	    desc->info0);
+ 	if (ts->buf_rel_source != HAL_WBM_REL_SRC_MODULE_FW &&
+@@ -16216,14 +16620,20 @@
+ 		return;
+ 
+ 	tx_data = &tx_ring->data[msdu_id];
++	if (tx_data->tx_debug.packet_id) {
++		qwzmac_tx_trace_failure(&sc->tx_trace,&tx_data->tx_debug,ECANCELED);
++		memset(&tx_data->tx_debug,0,sizeof(tx_data->tx_debug));
++	}
+ 
+ 	if (tx_data->m) {
++		bus_dmamap_sync(sc->sc_dmat,tx_data->map,0,tx_data->map->dm_mapsize,BUS_DMASYNC_POSTWRITE);
+ 		bus_dmamap_unload(sc->sc_dmat, tx_data->map);
+ 		m_freem(tx_data->m);
+ 		tx_data->m = NULL;
+ 
+ 		if (tx_ring->queued > 0) {
+ 			tx_ring->queued--;
++            sc->flow_diag.tx_released[tx_ring-sc->dp.tx_ring]++;
+ 			if (tx_ring->queued == 0)
+ 				wakeup(&tx_ring->queued);
+ 		}
+@@ -16239,7 +16649,6 @@
+ qwx_dp_tx_htt_tx_complete_buf(struct qwx_softc *sc, struct dp_tx_ring *tx_ring,
+     struct qwx_dp_htt_wbm_tx_status *ts)
+ {
+-	/* Not using Tx status info for now. Just free the buffer. */
+ 	qwx_dp_tx_free_txbuf(sc, ts->msdu_id, tx_ring);
+ }
+ 
+@@ -16256,6 +16665,22 @@
+ 	wbm_status = FIELD_GET(HTT_TX_WBM_COMP_INFO0_STATUS,
+ 	    status_desc->info0);
+ 
++	if ((unsigned)wbm_status < nitems(sc->flow_diag.tx_htt_status))
++		sc->flow_diag.tx_htt_status[wbm_status]++;
++	/* Preserve HTT's exact status namespace, including reinject/inspect. */
++	if (msdu_id < sc->hw_params.tx_ring_size &&
++	    (wbm_status==HAL_WBM_REL_HTT_TX_COMP_STATUS_OK ||
++	     wbm_status==HAL_WBM_REL_HTT_TX_COMP_STATUS_DROP ||
++	     wbm_status==HAL_WBM_REL_HTT_TX_COMP_STATUS_TTL ||
++	     wbm_status==HAL_WBM_REL_HTT_TX_COMP_STATUS_REINJ ||
++	     wbm_status==HAL_WBM_REL_HTT_TX_COMP_STATUS_INSPECT)) {
++		struct hal_tx_status hw={0};hw.buf_rel_source=HAL_WBM_REL_SRC_MODULE_FW;hw.status=wbm_status;
++		hw.tid=0xff; /* HTT does not provide TQM TID/rate/PPDU metadata. */
++		hw.peer_id=FIELD_GET(HTT_TX_WBM_COMP_INFO2_VALID,status_desc->info2)?
++		    FIELD_GET(HTT_TX_WBM_COMP_INFO2_SW_PEER_ID,status_desc->info2):HTT_INVALID_PEER_ID;
++		qwzmac_tx_trace_complete(&sc->tx_trace,&tx_ring->data[msdu_id].tx_debug,
++		    &hw,getnsecuptime(),QWZ_TX_DMA_UNCHECKED);
++	}
+ 	switch (wbm_status) {
+ 	case HAL_WBM_REL_HTT_TX_COMP_STATUS_OK:
+ 	case HAL_WBM_REL_HTT_TX_COMP_STATUS_DROP:
+@@ -16341,7 +16766,7 @@
+ 				*rate = 96;
+ 				break;
+ 			case ATH11K_HW_RATE_OFDM_54M:
+-				*rate = 104;
++				*rate = 108;
+ 				break;
+ 			default:
+ 				return EINVAL;
+@@ -16359,6 +16784,57 @@
+ 	return EINVAL;
+ }
+ 
++/* Linux ath11k_dp_tx_cache_peer_stats / update_txcompl use these hardware
++ * fields. Keep observations separate from the PPDU-based PHY rate: WBM
++ * does not supply actual NSS, so these samples cannot yield a full rate. */
++static void
++qwx_tx_observe_completion(struct qwx_softc *sc, struct qwx_tx_data *data,
++    const struct hal_tx_status *ts)
++{
++	struct qwzmac_flow_diagnostics *d=&sc->flow_diag;
++	uint64_t bytes=data->m->m_pkthdr.len, now=getnsecuptime();
++	unsigned tries=ts->try_cnt, bucket=tries;
++	uint64_t dma_checks=d->tx_dma_checks,dma_bad=d->tx_dma_mismatches;
++	qwzmac_tx_debug_completion(d,data->map,data->m,ts->status,tries,
++	    data->submitted_ns && now>=data->submitted_ns ? now-data->submitted_ns:0);
++	unsigned dma=(d->tx_dma_mismatches!=dma_bad?QWZ_TX_DMA_CHANGED:0)|
++	    (d->tx_dma_checks==dma_checks?QWZ_TX_DMA_UNCHECKED:0);
++	qwzmac_tx_trace_complete(&sc->tx_trace,&data->tx_debug,ts,now,dma);
++	d->tx_tqm_bytes+=bytes;
++	if (ts->status == HAL_WBM_TQM_REL_REASON_FRAME_ACKED)
++		d->tx_acked_bytes+=bytes;
++	if (tries > 1) { ++d->tx_retry_msdu; d->tx_retry_attempts+=tries-1; }
++	if (tries >= 4) {
++		bucket=4;
++		for (unsigned bound=8; tries >= bound && bucket < 7; bound*=2)
++			++bucket;
++	}
++	++d->tx_try_hist[bucket];
++	if (data->submitted_ns && now >= data->submitted_ns) {
++		uint64_t age=now-data->submitted_ns;
++		const uint64_t limits[]={1000000,4000000,16000000,64000000,
++		    256000000,1000000000,4000000000ULL};
++		unsigned i=0;
++		while (i < nitems(limits) && age >= limits[i]) ++i;
++		++d->tx_latency_hist[i];
++		if (age > d->tx_latency_max_ns) d->tx_latency_max_ns=age;
++	}
++	data->submitted_ns=0;
++	d->last_tx_try=tries; d->last_tx_peer=ts->peer_id; d->last_tx_tid=ts->tid;
++	if (ts->tid < nitems(d->tx_tid)) ++d->tx_tid[ts->tid];
++	if (!(ts->rate_stats & HAL_TX_RATE_STATS_INFO0_VALID)) {
++		++d->tx_rate_invalid;
++		return;
++	}
++	++d->tx_rate_valid;
++	d->last_tx_rate_raw=ts->rate_stats;
++	unsigned type=FIELD_GET(HAL_TX_RATE_STATS_INFO0_PKT_TYPE,ts->rate_stats);
++	if (type < nitems(d->tx_pkt_type)) ++d->tx_pkt_type[type];
++	++d->tx_bw[FIELD_GET(HAL_TX_RATE_STATS_INFO0_BW,ts->rate_stats)];
++	++d->tx_mcs[FIELD_GET(HAL_TX_RATE_STATS_INFO0_MCS,ts->rate_stats)];
++	++d->tx_gi[FIELD_GET(HAL_TX_RATE_STATS_INFO0_SGI,ts->rate_stats)];
++}
++
+ void
+ qwx_dp_tx_complete_msdu(struct qwx_softc *sc, struct dp_tx_ring *tx_ring,
+     uint32_t msdu_id, struct hal_tx_status *ts)
+@@ -16373,13 +16849,22 @@
+ 		return;
+ 	}
+ 
++	if (!tx_data->m) {
++		++sc->flow_diag.tx_unknown_completion;
++		return;
++	}
++	qwx_tx_observe_completion(sc, tx_data, ts);
++	if (tx_data->m && ts->status < nitems(sc->flow_diag.tx_tqm_status))
++		sc->flow_diag.tx_tqm_status[ts->status]++;
+ 	if (tx_data->m) {
++		bus_dmamap_sync(sc->sc_dmat,tx_data->map,0,tx_data->map->dm_mapsize,BUS_DMASYNC_POSTWRITE);
+ 		bus_dmamap_unload(sc->sc_dmat, tx_data->map);
+ 		m_freem(tx_data->m);
+ 		tx_data->m = NULL;
+ 	
+ 		if (tx_ring->queued > 0) {
+ 			tx_ring->queued--;
++            sc->flow_diag.tx_released[tx_ring-sc->dp.tx_ring]++;
+ 			if (tx_ring->queued == 0)
+ 				wakeup(&tx_ring->queued);
+ 		}
+@@ -16395,7 +16880,10 @@
+ 		if (qwx_mac_hw_ratecode_to_legacy_rate(tx_data->ni, mcs, pkt_type,
+ 		    &rateidx, &rate) == 0)
+ 			tx_data->ni->ni_txrate = rateidx;
+-	} else if (pkt_type == HAL_TX_RATE_STATS_PKT_TYPE_11N)
++	} else if ((ts->rate_stats & HAL_TX_RATE_STATS_INFO0_VALID) &&
++	    (pkt_type == HAL_TX_RATE_STATS_PKT_TYPE_11N ||
++	    pkt_type == HAL_TX_RATE_STATS_PKT_TYPE_11AC ||
++	    pkt_type == HAL_TX_RATE_STATS_PKT_TYPE_11AX))
+ 		tx_data->ni->ni_txmcs = mcs;
+ 
+ 	/*
+@@ -16881,6 +17369,8 @@
+     struct qwx_rx_msdu_list *msdu_list)
+ {
+ 	int drop = 0;
++    if ((unsigned)msdu->err_code < nitems(sc->flow_diag.rx_reo_errors))
++        sc->flow_diag.rx_reo_errors[msdu->err_code]++;
+ #if 0
+ 	ar->ab->soc_stats.reo_error[rxcb->err_code]++;
+ #endif
+@@ -17631,6 +18121,7 @@
+ 	struct rx_attention *rx_attention;
+ 	uint8_t l3pad_bytes;
+ 	uint32_t hal_rx_desc_sz = sc->hw_params.hal_desc_sz;
++	int ret;
+ 
+ 	msdu_len = qwx_dp_rx_h_msdu_start_msdu_len(sc, msdu->rx_desc);
+ 
+@@ -17683,7 +18174,9 @@
+ 
+ 	qwx_dp_rx_h_ppdu(sc, msdu->rx_desc, &msdu->rxi);
+ 
+-	qwx_dp_rx_h_mpdu(sc, msdu, msdu->rx_desc);
++	ret = qwx_dp_rx_h_mpdu(sc, msdu, msdu->rx_desc);
++	if (ret)
++		return ret;
+ 
+ 	msdu->tid = qwx_dp_rx_h_mpdu_start_tid(sc, msdu->rx_desc);
+ 
+@@ -17762,7 +18255,14 @@
+ 	memset(&msdu->rxi, 0, sizeof(msdu->rxi));
+ 	qwx_dp_rx_h_ppdu(sc, rx_desc, &msdu->rxi);
+ 
+-	return qwx_dp_rx_h_mpdu(sc, msdu, rx_desc);
++    ret = qwx_dp_rx_h_mpdu(sc, msdu, rx_desc);
++    /* Normal REO data path only. Linux ath11k marks process_msdu output
++     * RX_FLAG_DUP_VALIDATED; retain software checks for multicast and
++     * error/raw paths. This flag does not assert PN validation. */
++    if (!ret && !msdu->is_mcbc &&
++        (msdu->rxi.rxi_flags & IEEE80211_RXI_AMPDU_DONE))
++        msdu->rxi.rxi_flags |= IEEE80211_RXI_HW_DUP_VALIDATED;
++    return ret;
+ }
+ 
+ void
+@@ -17837,12 +18337,14 @@
+ 		ret = qwx_dp_rx_process_msdu(sc, msdu, msdu_list);
+ 		if (ret) {
+ 			DNPRINTF(QWX_D_MAC, "Unable to process msdu: %d", ret);
++            sc->flow_diag.rx_process_errors++;
+ 			m_freem(msdu->m);
+ 			msdu->m = NULL;
+ 			ifp->if_ierrors++;
+ 			continue;
+ 		}
+ 
++        sc->flow_diag.rx_to_net80211++;
+ 		qwx_dp_rx_deliver_msdu(sc, msdu);
+ 		msdu->m = NULL;
+ 	}
+@@ -17886,12 +18388,17 @@
+ 		idx = FIELD_GET(DP_RXDMA_BUF_COOKIE_BUF_ID, cookie);
+ 		mac_id = FIELD_GET(DP_RXDMA_BUF_COOKIE_PDEV_ID, cookie);
+ 
+-		if (mac_id >= MAX_RADIOS)
++		if (mac_id >= MAX_RADIOS) {
++            sc->flow_diag.rx_bad_cookie++;
+ 			continue;
++        }
+ 
+ 		rx_ring = &pdev_dp->rx_refill_buf_ring;
+-		if (idx >= rx_ring->bufs_max || isset(rx_ring->freemap, idx))
++		if (idx >= rx_ring->bufs_max || isset(rx_ring->freemap, idx)) {
++            sc->flow_diag.rx_bad_cookie++;
+ 			continue;
++        }
++        sc->flow_diag.rx_reaped[ring_id]++;
+ 
+ 		rx_data = &rx_ring->rx_data[idx];
+ 		bus_dmamap_unload(sc->sc_dmat, rx_data->map);
+@@ -17905,6 +18412,7 @@
+ 		    desc->info0);
+ 		if (push_reason !=
+ 		    HAL_REO_DEST_RING_PUSH_REASON_ROUTING_INSTRUCTION) {
++            sc->flow_diag.rx_bad_route++;
+ 			m_freem(m);
+ #if 0
+ 			sc->soc_stats.hal_reo_error[
+@@ -17937,6 +18445,17 @@
+ 			total_msdu_reaped++;
+ 			done = 1;
+ 		}
++
++		/* Linux ath11k_dp_process_rx observes the NAPI budget. Bound
++		 * our shared spl hold as well, without splitting a continued
++		 * MSDU. A software IRQ is mandatory: MSI may already be consumed.
++		 * Teardown purge and callers outside an IRQ still drain fully. */
++		if (!purge && done && sc->rx_poll_budget != 0 &&
++		    total_msdu_reaped >= sc->rx_poll_budget &&
++		    qwzmac_pci_intr_reschedule()) {
++			sc->flow_diag.rx_budget_yields++;
++			break;
++		}
+ 	}
+ 
+ 	/* Hw might have updated the head pointer after we cached it.
+@@ -17991,6 +18510,9 @@
+ 	const size_t size = DP_RX_BUFFER_SIZE;
+ 	int ret, idx;
+ 
++	if (!qwx_dp_rxdma_ring_ready(sc, rx_ring))
++		return NULL;
++
+ 	m = m_gethdr(M_DONTWAIT, MT_DATA);
+ 	if (m == NULL)
+ 		return NULL;
+@@ -18008,7 +18530,7 @@
+ 		goto fail_free_mbuf;
+ 
+ 	rx_data = &rx_ring->rx_data[idx];
+-	if (rx_data->m != NULL)
++	if (rx_data->m != NULL || rx_data->map == NULL)
+ 		goto fail_free_mbuf;
+ 
+ 	KASSERT(rx_data->map);
+@@ -18053,10 +18575,21 @@
+ 	dp = &sc->pdev_dp;
+ 	pmon = &dp->mon_data;
+ 
++	if (mac_id < 0 ||
++	    mac_id >= sc->num_radios * sc->hw_params.num_rxmda_per_pdev ||
++	    sc->hw_params.hw_ops == NULL ||
++	    sc->hw_params.hw_ops->mac_id_to_srng_id == NULL)
++		return 0;
++
+ 	srng_id = sc->hw_params.hw_ops->mac_id_to_srng_id(&sc->hw_params,
+ 	    mac_id);
++	if (srng_id < 0 || srng_id >= nitems(dp->rx_mon_status_refill_ring))
++		return 0;
+ 	rx_ring = &dp->rx_mon_status_refill_ring[srng_id];
++	if (!qwx_dp_rxdma_ring_ready(sc, rx_ring))
++		return 0;
+ 
++
+ 	srng = &sc->hal.srng_list[rx_ring->refill_buf_ring.ring_id];
+ #ifdef notyet
+ 	spin_lock_bh(&srng->lock);
+@@ -18080,6 +18613,10 @@
+ 			}
+ 
+ 			rx_data = &rx_ring->rx_data[buf_idx];
++			if (rx_data->map == NULL || rx_data->m == NULL) {
++				pmon->buf_state = DP_MON_STATUS_NO_DMA;
++				break;
++			}
+ 
+ 			bus_dmamap_sync(sc->sc_dmat, rx_data->map, 0,
+ 			    rx_data->m->m_pkthdr.len, BUS_DMASYNC_POSTREAD);
+@@ -19264,7 +19801,7 @@
+ 		break;
+ 	default:
+ 		DPRINTF("%s: unknown cc params flags: 0x%x",
+-		    init_cc_params->flags);
++		    __func__, init_cc_params->flags);
+ 		ret = EINVAL;
+ 		goto err;
+ 	}
+@@ -19284,6 +19821,34 @@
+ 	return ret;
+ }
+ 
++static void
++qwx_configured_country(struct qwx_softc *sc)
++{
++    sc->regdom_set_by_user=false;
++    if (!qwzmac_country_name[0]) return;
++    if (sc->num_radios<1 || sc->num_radios>nitems(sc->pdevs)) {
++        printf("Nfa765Wifi: CountryName request skipped; invalid radio count %u\n",sc->num_radios);
++        return;
++    }
++    for (unsigned i=0;i<sc->num_radios;++i) {
++        int error;
++        if (sc->hw_params.current_cc_support) {
++            struct wmi_set_current_country_params p={0};
++            memcpy(p.alpha2,qwzmac_country_name,2);
++            error=qwx_wmi_send_set_current_country_cmd(sc,i,&p);
++        } else {
++            struct wmi_init_country_params p={0};p.flags=ALPHA_IS_SET;
++            memcpy(p.cc_info.alpha2,qwzmac_country_name,2);
++            error=qwx_wmi_send_init_country_cmd(sc,i,&p);
++        }
++        printf("Nfa765Wifi: CountryName=%c%c startup request radio=%u result=%d; regulatory event required\n",
++            qwzmac_country_name[0],qwzmac_country_name[1],i,error);
++        /* Only a successfully submitted phy0 user hint disables discovery
++         * hints. This flag grants no channels or transmit permission. */
++        if (i==0 && error==0) sc->regdom_set_by_user=true;
++    }
++}
++
+ void
+ qwx_set_cc_task(void *arg)
+ {
+@@ -19293,6 +19858,11 @@
+ 	struct wmi_init_country_params init_country_param = {};
+ 	int i;
+ 
++	/* Also cover an automatic update queued before the user hint. */
++	if (sc->regdom_set_by_user) {
++		refcnt_rele_wake(&sc->task_refs);
++		return;
++	}
+ 	if (ifp->if_flags & IFF_DEBUG) {
+ 		printf("%s: firmware has detected regulatory domain '%c%c' "
+ 		    "(0x%x)\n", sc->sc_dev.dv_xname,
+@@ -20044,6 +20614,10 @@
+ 		ptr += sizeof(*he_mcs);
+ 	}
+ 
++    sc->phy_diag.last_peer_mode=param->peer_phymode;
++    sc->phy_diag.last_peer_nss=param->peer_nss;
++    sc->phy_diag.last_peer_flags=cmd->peer_flags;
++    sc->phy_diag.last_peer_he_mcs_count=param->peer_he_mcs_count;
+ 	ret = qwx_wmi_cmd_send(wmi, m, WMI_PEER_ASSOC_CMDID);
+ 	if (ret) {
+ 		if (ret != ESHUTDOWN) {
+@@ -20054,6 +20628,8 @@
+ 		return ret;
+ 	}
+ 
++    ++sc->phy_diag.peer_assoc_sent;
++
+ 	DNPRINTF(QWX_D_WMI, "%s: cmd peer assoc vdev id %d assoc id %d "
+ 	    "peer mac %s peer_flags %x rate_caps %x peer_caps %x "
+ 	    "listen_intval %d ht_caps %x max_mpdu %d nss %d phymode %d "
+@@ -20134,11 +20710,12 @@
+ 	wmi_cfg->sched_params = tg_cfg->sched_params;
+ 	wmi_cfg->twt_ap_pdev_count = tg_cfg->twt_ap_pdev_count;
+ 	wmi_cfg->twt_ap_sta_count = tg_cfg->twt_ap_sta_count;
+-#ifdef notyet /* 6 GHz support */
++/* Linux v6.6: negotiate extended country event when advertised. */
+ 	wmi_cfg->host_service_flags &=
+ 	    ~(1 << WMI_CFG_HOST_SERVICE_FLAG_REG_CC_EXT);
+ 	wmi_cfg->host_service_flags |= (tg_cfg->is_reg_cc_ext_event_supported <<
+ 	    WMI_CFG_HOST_SERVICE_FLAG_REG_CC_EXT);
++#ifdef notyet
+ 	wmi_cfg->flags2 = WMI_RSRC_CFG_FLAG2_CALC_NEXT_DTIM_COUNT_SET;
+ 	wmi_cfg->ema_max_vap_cnt = tg_cfg->ema_max_vap_cnt;
+ 	wmi_cfg->ema_max_profile_period = tg_cfg->ema_max_profile_period;
+@@ -20274,7 +20851,7 @@
+ 
+ 	sc->hw_params.hw_ops->wmi_init_config(sc, &config);
+ 
+-	if (isset(sc->wmi.svc_map, WMI_TLV_SERVICE_REG_CC_EXT_EVENT_SUPPORT))
++	if (qwzmac_6_scan_enabled && isset(sc->wmi.svc_map, WMI_TLV_SERVICE_REG_CC_EXT_EVENT_SUPPORT))
+ 		config.is_reg_cc_ext_event_supported = 1;
+ 
+ 	memcpy(&wmi_sc->wlan_resource_config, &config, sizeof(config));
+@@ -21115,6 +21692,7 @@
+ {
+ 	int ret;
+ 
++	sc->flow_diag.init_stage=30;
+ 	ret = qwx_core_start_firmware(sc, sc->fw_mode);
+ 	if (ret) {
+ 		printf("%s: failed to start firmware: %d\n",
+@@ -21122,6 +21700,7 @@
+ 		return ret;
+ 	}
+ 
++	sc->flow_diag.init_stage=31;
+ 	ret = qwx_ce_init_pipes(sc);
+ 	if (ret) {
+ 		printf("%s: failed to initialize CE: %d\n",
+@@ -21129,6 +21708,7 @@
+ 		goto err_firmware_stop;
+ 	}
+ 
++	sc->flow_diag.init_stage=32;
+ 	ret = qwx_dp_alloc(sc);
+ 	if (ret) {
+ 		printf("%s: failed to init DP: %d\n",
+@@ -21157,6 +21737,7 @@
+ #if 0
+ 	mutex_lock(&ab->core_lock);
+ #endif
++	sc->flow_diag.init_stage=33;
+ 	ret = qwx_core_start(sc);
+ 	if (ret) {
+ 		printf("%s: failed to start core: %d\n",
+@@ -21170,6 +21751,7 @@
+ 		    ether_sprintf(sc->mac_addr));
+ 	}
+ 
++	sc->flow_diag.init_stage=34;
+ 	ret = qwx_core_pdev_create(sc);
+ 	if (ret) {
+ 		printf("%s: failed to create pdev core: %d\n",
+@@ -21294,6 +21876,7 @@
+ 		return error;
+ 	}
+ 
++	sc->flow_diag.init_stage=10;
+ 	error = sc->ops.power_up(sc);
+ 	if (error)
+ 		qwx_qmi_deinit_service(sc);
+@@ -22629,7 +23212,29 @@
+ 		pipe = &sc->ce.ce_pipe[i];
+ 		if (qwx_ce_need_shadow_fix(i))
+ 			qwx_dp_shadow_stop_timer(sc, &sc->ce.hp_timer[i]);
+-		if (pipe->src_ring) {
++        if (pipe->src_ring && pipe->src_ring->per_transfer_context[0]) {
++            struct qwx_ce_ring *ring=pipe->src_ring;
++            struct qwx_tx_data *base=ring->per_transfer_context[0];
++            for (unsigned n=0;n<ring->nentries;++n) {
++                struct qwx_tx_data *tx=ring->per_transfer_context[n];
++                if (!tx) continue;
++                if (tx->map) { bus_dmamap_unload(sc->sc_dmat,tx->map); bus_dmamap_destroy(sc->sc_dmat,tx->map); }
++                if (tx->m) m_freem(tx->m);
++            }
++            free(base,M_DEVBUF,ring->nentries*sizeof(*base));
++        }
++        if (pipe->dest_ring && pipe->dest_ring->per_transfer_context[0]) {
++            struct qwx_ce_ring *ring=pipe->dest_ring;
++            struct qwx_rx_data *base=ring->per_transfer_context[0];
++            for (unsigned n=0;n<ring->nentries;++n) {
++                struct qwx_rx_data *rx=ring->per_transfer_context[n];
++                if (!rx) continue;
++                if (rx->map) { bus_dmamap_unload(sc->sc_dmat,rx->map); bus_dmamap_destroy(sc->sc_dmat,rx->map); }
++                if (rx->m) m_freem(rx->m);
++            }
++            free(base,M_DEVBUF,ring->nentries*sizeof(*base));
++        }
++        if (pipe->src_ring) {
+ 			qwx_ce_free_ring(sc, pipe->src_ring);
+ 			pipe->src_ring = NULL;
+ 		}
+@@ -22673,6 +23278,8 @@
+ 				struct qwx_tx_data *ctx = &txdata[j];
+ 				bus_dmamap_destroy(sc->sc_dmat, ctx->map);
+ 			}
++            memset(pipe->src_ring->per_transfer_context,0,
++                pipe->src_ring->nentries*sizeof(void *));
+ 			free(txdata, M_DEVBUF, size);
+ 			return ret;
+ 		}
+@@ -22709,6 +23316,8 @@
+ 				struct qwx_rx_data *ctx = &rxdata[j];
+ 				bus_dmamap_destroy(sc->sc_dmat, ctx->map);
+ 			}
++            memset(pipe->dest_ring->per_transfer_context,0,
++                pipe->dest_ring->nentries*sizeof(void *));
+ 			free(rxdata, M_DEVBUF, size);
+ 			return ret;
+ 		}
+@@ -22882,10 +23491,21 @@
+ 
+ 	for (pipe_num = 0; pipe_num < sc->hw_params.ce_count; pipe_num++) {
+ 		pipe = &sc->ce.ce_pipe[pipe_num];
+-		qwx_ce_rx_pipe_cleanup(pipe);
++        qwx_ce_rx_pipe_cleanup(pipe);
++        // Once reset completed, queued TX cannot complete through hardware.
++        // Reclaim exactly the packets/maps still owned by the ring.
++        if (!sc->nfa_ce_live && pipe->src_ring) {
++            struct qwx_ce_ring *ring = pipe->src_ring;
++            for (unsigned i=0; i<ring->nentries; ++i) {
++                struct qwx_tx_data *tx = ring->per_transfer_context[i];
++                if (!tx || !tx->m) continue;
++                bus_dmamap_unload(sc->sc_dmat, tx->map);
++                m_freem(tx->m); tx->m=NULL;
++            }
++        }
+ 
+ 		/* Cleanup any src CE's which have interrupts disabled */
+-		if (!test_bit(ATH11K_FLAG_QMI_FAIL, sc->sc_flags))
++		if (sc->nfa_ce_live && !test_bit(ATH11K_FLAG_QMI_FAIL, sc->sc_flags))
+ 			qwx_ce_poll_send_completed(sc, pipe_num);
+ 	}
+ }
+@@ -23017,6 +23637,8 @@
+ 	int i;
+ 	int ret;
+ 
++	sc->nfa_ce_live = 1;
++
+ 	for (i = 0; i < sc->hw_params.ce_count; i++) {
+ 		pipe = &sc->ce.ce_pipe[i];
+ 
+@@ -23542,6 +24164,7 @@
+ 		num_channels++;
+ 	}
+ 
++	num_channels += sc->sixghz.count;
+ 	if (!num_channels)
+ 		return EINVAL;
+ 
+@@ -23568,11 +24191,9 @@
+ 		    (!scan_5ghz && IEEE80211_IS_CHAN_5GHZ(channel)))
+ 			continue;
+ 
+-		ch->allow_ht = true;
+-#ifdef notyet
+-		ch->allow_vht = true;
+-		ch->allow_he = true;
+-#endif
++        ch->allow_ht = !!(channel->ic_flags & IEEE80211_CHAN_HT);
++        ch->allow_vht = IEEE80211_IS_CHAN_AC(channel);
++        ch->allow_he = IEEE80211_CHAN_HE(channel);
+ 		ch->dfs_set = !!(IEEE80211_IS_CHAN_5GHZ(channel) &&
+ 		    (channel->ic_flags & IEEE80211_CHAN_PASSIVE));
+ 		ch->is_chan_passive = !!(channel->ic_flags &
+@@ -23620,6 +24241,14 @@
+ 		 */
+ 	}
+ 
++    for (unsigned i=0;i<sc->sixghz.count;++i) {
++        const struct qwzmac_6_channel *six=&sc->sixghz.channels[i];
++        ch->mhz=ch->cfreq1=six->freq;ch->phy_mode=MODE_11AX_HE20;
++        ch->allow_he=1;ch->is_chan_passive=1;
++        ch->psc_channel=qwzmac_6_psc(six->freq);
++        ch->maxpower=ch->maxregpower=MIN((unsigned)six->maxpower*2,127);
++        ch->antennamax=MIN((unsigned)six->antenna*2,127);++ch;
++    }
+ 	ret = qwx_wmi_send_scan_chan_list_cmd(sc, pdev_id, params);
+ 	free(params, M_DEVBUF, params_size);
+ 
+@@ -23640,6 +24269,8 @@
+ int
+ qwx_mac_register(struct qwx_softc *sc)
+ {
++    /* Before channel_init/media_init: use firmware capabilities. */
++    qwx_phy_setup_caps(sc);
+ 	/* Initialize channel counters frequency value in hertz */
+ 	sc->cc_freq_hz = IPQ8074_CC_FREQ_HERTZ;
+ 
+@@ -23795,7 +24426,8 @@
+ 		goto err;
+ 	}
+ 
+-	qwx_set_antenna(pdev, pdev->cap.tx_chain_mask, pdev->cap.rx_chain_mask);
++	ret = qwx_set_antenna(pdev, pdev->cap.tx_chain_mask, pdev->cap.rx_chain_mask);
++    if (ret) goto err;
+ 
+ 	memset(ic->ic_sup_mcs, 0, sizeof(ic->ic_sup_mcs));
+ 	ic->ic_sup_mcs[0] = 0xff;		/* MCS 0-7 */
+@@ -23805,6 +24437,7 @@
+ 		ic->ic_sup_mcs[2] = 0xff;		/* MCS 16-23 */
+ 	if (sc->num_rx_chains > 3)
+ 		ic->ic_sup_mcs[3] = 0xff;		/* MCS 24-31 */
++    qwx_phy_setup_caps(sc);
+ 	
+ 
+ 	/* TODO: Do we need to enable ANI? */
+@@ -24040,40 +24673,38 @@
+ 	arg.dtim_period = ic->ic_dtim_period;
+ 	arg.bcn_intval = ic->ic_lintval;
+ 
+-	arg.channel.freq = chan->ic_freq;
+-	arg.channel.band_center_freq1 = chan->ic_freq;
+-	arg.channel.band_center_freq2 = chan->ic_freq;
++    unsigned started_width=qwx_phy_channel(sc, ic->ic_bss, &arg.channel);
++	if (!started_width)
++        return EINVAL;
+ 
+-	/* Deduce a legacy mode based on the channel characteristics. */
+-	if (ieee80211_node_supports_ht(ic->ic_bss) &&
+-	    (chan->ic_flags & IEEE80211_CHAN_HT)) {
+-		arg.channel.allow_ht = 1;
+-		if (IEEE80211_CHAN_40MHZ_ALLOWED(chan) &&
+-		    ieee80211_node_supports_ht_chan40(ic->ic_bss))
+-			sco = ic->ic_bss->ni_htop0 &
+-			    IEEE80211_HTOP0_SCO_MASK;
+-		if (sco == IEEE80211_HTOP0_SCO_SCA) {
+-			arg.channel.band_center_freq1 = chan->ic_freq + 10;
+-			arg.channel.mode = IEEE80211_IS_CHAN_5GHZ(chan) ?
+-			    MODE_11NA_HT40 : MODE_11NG_HT40;
+-		} else if (sco == IEEE80211_HTOP0_SCO_SCB) {
+-			arg.channel.band_center_freq1 = chan->ic_freq - 10;
+-			arg.channel.mode = IEEE80211_IS_CHAN_5GHZ(chan) ?
+-			    MODE_11NA_HT40 : MODE_11NG_HT40;
+-		} else
+-			arg.channel.mode = IEEE80211_IS_CHAN_5GHZ(chan) ?
+-			    MODE_11NA_HT20 : MODE_11NG_HT20;
+-	} else if (IEEE80211_IS_CHAN_5GHZ(chan))
+-		arg.channel.mode = MODE_11A;
+-	else if (ic->ic_bss->ni_flags & IEEE80211_NODE_ERP)
+-		arg.channel.mode = MODE_11G;
+-	else
+-		arg.channel.mode = MODE_11B;
+-
+ 	arg.channel.min_power = 0;
+ 	arg.channel.max_power = 20; /* XXX */
+ 	arg.channel.max_reg_power = 20; /* XXX */
+ 	arg.channel.max_antenna_gain = 0; /* XXX */
++    if (IEEE80211_IS_CHAN_6GHZ(chan)) {
++        unsigned type=(ic->ic_bss->ni_he_6ghz_op[1]>>3)&7;
++        if (!qwzmac_6_tx_allowed(&sc->sixghz,chan->ic_freq,
++            arg.channel.band_center_freq1,started_width,type)) return EACCES;
++        int power=127;unsigned antenna=127;
++        struct qwzmac_6_profile profile;
++        if (!qwzmac_6_profile(&sc->six_join_bss,&profile) || profile.ap_type!=0)
++            return EACCES;
++        power=MIN(power,profile.power20);
++        for (unsigned i=0;i<sc->sixghz.tx_rule_count;++i) {
++            const struct qwzmac_6_tx_rule *r=&sc->sixghz.tx_rules[i];
++            if (r->ap_type==type && r->start<=chan->ic_freq-10 &&
++                r->end>=chan->ic_freq+10) {
++                power=MIN(power,r->power);antenna=MIN(antenna,r->antenna);
++                if (r->psd_valid) power=MIN(power,(int)r->psd+13);
++            }
++        }
++        if (power<0) return EACCES; /* negative power encoding not implemented */
++        arg.channel.max_power=arg.channel.max_reg_power=MIN(power,20);
++        arg.channel.max_antenna_gain=antenna;
++        arg.pmf_enabled=true;
++        arg.he_ops=ic->ic_bss->ni_he_oper_params[0] |
++            (ic->ic_bss->ni_he_oper_params[1]<<8) | (ic->ic_bss->ni_he_oper_params[2]<<16);
++    }
+ 
+ 	arg.pref_tx_streams = sc->num_tx_chains;
+ 	arg.pref_rx_streams = sc->num_rx_chains;
+@@ -24107,7 +24738,8 @@
+ 	}
+ #endif
+ 	/* XXX */
+-	arg.channel.passive |= !!(ieee80211_chan2ieee(ic, chan) >= 52);
++	arg.channel.passive |= IEEE80211_IS_CHAN_5GHZ(chan) &&
++        ieee80211_chan2ieee(ic, chan)>=52;
+ 
+ 	DNPRINTF(QWX_D_MAC, "%s: vdev %d start center_freq %d phymode %s\n",
+ 	    __func__, arg.vdev_id, arg.channel.freq,
+@@ -24131,6 +24763,11 @@
+ 
+ 	if (!restart)
+ 		sc->num_started_vdevs++;
++	arvif->started_phymode = arg.channel.mode;
++	arvif->started_center_freq = arg.channel.band_center_freq1;
++    arvif->started_width=started_width;
++    arvif->width_pending_count=0;
++    arvif->width_recovery_queued=0;
+ 
+ 	DNPRINTF(QWX_D_MAC, "%s: vdev %d started\n", __func__, arvif->vdev_id);
+ 
+@@ -24504,12 +25141,14 @@
+ 		splx(s);
+ 		return;
+ 	}
++    ++sc->phy_diag.recoveries;
+ 
+ 	if (ifp->if_flags & IFF_RUNNING)
+ 		qwx_stop(ifp);
+ 
+-	if ((ifp->if_flags & (IFF_UP | IFF_RUNNING)) == IFF_UP)
+-		qwx_init(ifp);
++	if ((ifp->if_flags & (IFF_UP | IFF_RUNNING)) == IFF_UP &&
++	    qwx_init(ifp) != 0)
++		qwx_stop(ifp);
+ 
+ 	rw_exit(&sc->ioctl_rwl);
+ 	splx(s);
+@@ -24526,10 +25165,10 @@
+ #endif
+ 	DNPRINTF(QWX_D_MAC, "%s: vdev id for 11d scan %d\n", __func__,
+ 	    sc->vdev_id_11d_scan);
+-#if 0
+-	if (ar->regdom_set_by_user)
++	/* Linux ath11k_mac_11d_scan_start: do not start firmware country
++	 * discovery when the user has explicitly selected the country. */
++	if (sc->regdom_set_by_user)
+ 		goto fin;
+-#endif
+ 	if (sc->vdev_id_11d_scan != QWX_11D_INVALID_VDEV_ID)
+ 		goto fin;
+ 
+@@ -24561,7 +25200,8 @@
+ fin:
+ 	if (sc->state_11d == ATH11K_11D_PREPARING) {
+ 		sc->state_11d = ATH11K_11D_IDLE;
+-		sc->completed_11d_scan = 0;
++		sc->completed_11d_scan = 1;
++		wakeup(&sc->completed_11d_scan);
+ 	}
+ #ifdef notyet
+ 	mutex_unlock(&ar->ab->vdev_id_11d_lock);
+@@ -24574,11 +25214,22 @@
+ 	struct ieee80211com *ic = &sc->sc_ic;
+ 	struct ifnet *ifp = &ic->ic_if;
+ 	enum ath11k_scan_state ostate;
++#ifdef QWZMAC
++	int native_cache = ifp->if_qwzmac_scan_cache;
++#endif
+ 
+ #ifdef notyet
+ 	lockdep_assert_held(&ar->data_lock);
+ #endif
+ 	ostate = sc->scan.state;
++#ifdef QWZMAC
++ if (ostate != ATH11K_SCAN_IDLE && ifp->if_qwzmac_scan_active) {
++  ifp->if_qwzmac_scan_done = ifp->if_qwzmac_scan_active;
++  ifp->if_qwzmac_scan_done_error = ifp->if_qwzmac_scan_error ? ifp->if_qwzmac_scan_error : ETIMEDOUT;
++  ifp->if_qwzmac_scan_active = 0;
++ }
++#endif
++
+ 	switch (ostate) {
+ 	case ATH11K_SCAN_IDLE:
+ 		break;
+@@ -24595,6 +25246,24 @@
+ 		sc->scan.roc_freq = 0;
+ 
+ 		timeout_del(&sc->scan.timeout);
++#ifdef QWZMAC
++		ifp->if_qwzmac_scan_cache = 0;
++        if (sc->six_join_pending) {
++            ic->ic_flags &= ~IEEE80211_F_BGSCAN;
++        } else
++		if (native_cache && ic->ic_opmode == IEEE80211_M_STA &&
++		    (ic->ic_state == IEEE80211_S_RUN || ic->ic_state == IEEE80211_S_SCAN)) {
++			/* WCL owns association. Its channel/SSID-limited discovery
++			 * can omit the current AP. OpenBSD end_scan would then
++			 * restart SCAN or roam and tear down a healthy connection.
++			 * qwx background scans keep the negotiated PHY mode and
++			 * firmware returns to the home channel before completion.
++			 * In SCAN, end_scan would also start another autonomous full
++			 * sweep between every WCL batch. Remain idle until the next
++			 * discovery or explicit join instead (like mac80211 scan work). */
++			ic->ic_flags &= ~IEEE80211_F_BGSCAN;
++		} else
++#endif
+ 		if (!sc->scan.is_roc)
+ 			ieee80211_end_scan(ifp);
+ 
+@@ -25627,9 +26296,29 @@
+ 	wh->i_fc[0] &= ~IEEE80211_FC0_SUBTYPE_QOS;
+ }
+ 
++/* Completion IDs need not arrive in submission order. Search the bounded
++ * ID table, as Linux's idr_alloc does, instead of treating a busy cursor
++ * as a full hardware ring. Ownership is claimed only after DMA submission. */
++static int
++qwx_tx_find_free_id(struct qwx_tx_data *data, unsigned count, unsigned start)
++{
++	unsigned id = start;
++
++	if (data == NULL || count == 0 || start >= count)
++		return -1;
++	for (unsigned n = 0; n < count; n++) {
++		if (data[id].m == NULL && data[id].ni == NULL &&
++		    data[id].map != NULL)
++			return id;
++		if (++id == count)
++			id = 0;
++	}
++	return -1;
++}
++
+ int
+ qwx_dp_tx(struct qwx_softc *sc, struct qwx_vif *arvif, uint8_t pdev_id,
+-    struct ieee80211_node *ni, struct mbuf *m)
++    struct ieee80211_node *ni, struct mbuf *m, struct qwzmac_tx_stamp *trace)
+ {
+ 	struct ieee80211com *ic = &sc->sc_ic;
+ 	struct qwx_dp *dp = &sc->dp;
+@@ -25670,12 +26359,13 @@
+ 		return ENOSPC;
+ 	}
+ 
+-	msdu_id = tx_ring->cur;
+-	tx_data = &tx_ring->data[msdu_id];
+-	if (tx_data->m != NULL) {
++	msdu_id = qwx_tx_find_free_id(tx_ring->data,
++	    sc->hw_params.tx_ring_size, tx_ring->cur);
++	if (msdu_id < 0) {
+ 		m_freem(m);
+ 		return ENOSPC;
+ 	}
++	tx_data = &tx_ring->data[msdu_id];
+ 
+ 	ti.desc_id = FIELD_PREP(DP_TX_DESC_ID_MAC_ID, pdev_id) |
+ 	    FIELD_PREP(DP_TX_DESC_ID_MSDU_ID, msdu_id) |
+@@ -25766,6 +26456,7 @@
+ 		m_freem(m);
+ 		return EINVAL;
+ 	}
++	qwzmac_tx_trace_encap(&sc->tx_trace,m,trace);
+ 	ret = bus_dmamap_load_mbuf(sc->sc_dmat, tx_data->map,
+ 	    m, BUS_DMA_WRITE | BUS_DMA_NOWAIT);
+ 	if (ret && ret != EFBIG) {
+@@ -25789,6 +26480,12 @@
+ 			return ret;
+ 		}
+ 	}
++	/* Linux dma_map_single(DMA_TO_DEVICE) hands bytes to the device
++	 * before TCL publication. Pair this with POSTWRITE on all data frees.
++	 * Existing x86 ring fences already order stores: API hardening,
++	 * not proof of a cache-related duplex root cause. */
++	bus_dmamap_sync(sc->sc_dmat,tx_data->map,0,
++	    tx_data->map->dm_mapsize,BUS_DMASYNC_PREWRITE);
+ 	ti.paddr = tx_data->map->dm_segs[0].ds_addr;
+ 
+ 	ti.data_len = m->m_pkthdr.len;
+@@ -25812,6 +26509,7 @@
+ #ifdef notyet
+ 		spin_unlock_bh(&tcl_ring->lock);
+ #endif
++		bus_dmamap_sync(sc->sc_dmat,tx_data->map,0,tx_data->map->dm_mapsize,BUS_DMASYNC_POSTWRITE);
+ 		bus_dmamap_unload(sc->sc_dmat, tx_data->map);
+ 		m_freem(m);
+ 		return ENOMEM;
+@@ -25819,9 +26517,15 @@
+ 
+ 	tx_data->m = m;
+ 	tx_data->ni = ni;
++	tx_data->submitted_ns=getnsecuptime();
+ 
+ 	qwx_hal_tx_cmd_desc_setup(sc,
+ 	    hal_tcl_desc + sizeof(struct hal_tlv_hdr), &ti);
++	struct hal_tcl_data_cmd *debug_cmd=(void *)((uint8_t *)hal_tcl_desc+sizeof(struct hal_tlv_hdr));
++	uint32_t debug_info[5]={debug_cmd->info0,debug_cmd->info1,debug_cmd->info2,debug_cmd->info3,debug_cmd->info4};
++	qwzmac_tx_trace_submit(&sc->tx_trace,trace,ti.ring_id,ti.desc_id,ti.tid,
++	    debug_info,tx_data->submitted_ns);
++	tx_data->tx_debug=*trace;
+ 
+ 	qwx_hal_srng_access_end(sc, tcl_ring);
+ 
+@@ -25830,7 +26534,8 @@
+ 	spin_unlock_bh(&tcl_ring->lock);
+ #endif
+ 	tx_ring->queued++;
+-	tx_ring->cur = (tx_ring->cur + 1) % sc->hw_params.tx_ring_size;
++    sc->flow_diag.tx_submitted[ti.ring_id]++;
++	tx_ring->cur = (msdu_id + 1) % sc->hw_params.tx_ring_size;
+ 
+ 	if (tx_ring->queued >= sc->hw_params.tx_ring_size - 1)
+ 		sc->qfullmsk |= (1 << ti.ring_id); 
+@@ -25901,6 +26606,39 @@
+ qwx_mac_mgmt_tx_wmi(struct qwx_softc *sc, struct qwx_vif *arvif,
+     uint8_t pdev_id, struct ieee80211_node *ni, struct mbuf *m)
+ {
++    return qwx_mac_mgmt_tx_tagged(sc, arvif, pdev_id, ni, m, 0, 0);
++}
++
++/* Caller holds spl and transfers m. On success the descriptor owns ni's
++ * reference until real WMI completion or purge; on error caller releases ni. */
++int
++qwx_auth_mgmt_tx(struct qwx_softc *sc, struct ieee80211_node *ni,
++    struct mbuf *m, uint64_t generation, uint32_t ticket)
++{
++    struct qwx_pdev *pdev = qwx_get_pdev_for_chan(sc, ni->ni_chan);
++    if (!pdev || !generation || !ticket) { m_freem(m); return EINVAL; }
++    return qwx_mac_mgmt_tx_tagged(sc, &sc->sc_vif, pdev->pdev_id,
++        ni, m, generation, ticket);
++}
++
++static void
++qwx_auth_mgmt_done(struct qwx_softc *sc, struct qwx_tx_data *data, int success)
++{
++    struct ifnet *ifp = &sc->sc_ic.ic_if;
++    uint64_t generation = data->auth_generation;
++    uint32_t ticket = data->auth_ticket;
++    /* Clear BEFORE callback or any subsequent descriptor reuse. A cancelled
++     * session still gets its own old ticket, never the new join's identity. */
++    data->auth_generation = 0; data->auth_ticket = 0;data->mgmt_cookie=0;
++    if (generation && ticket && ifp->if_qwzmac_auth_tx_status)
++        ifp->if_qwzmac_auth_tx_status(ifp, generation, ticket, success);
++}
++
++static int
++qwx_mac_mgmt_tx_tagged(struct qwx_softc *sc, struct qwx_vif *arvif,
++    uint8_t pdev_id, struct ieee80211_node *ni, struct mbuf *m,
++    uint64_t generation, uint32_t ticket)
++{
+ 	struct ieee80211com *ic = &sc->sc_ic;
+ 	struct qwx_txmgmt_queue *txmgmt = &arvif->txmgmt;
+ 	struct qwx_tx_data *tx_data;
+@@ -25909,16 +26647,19 @@
+ 	int ret;
+ 	uint8_t subtype;
+ 
+-	buf_id = txmgmt->cur;
++	buf_id = qwx_tx_find_free_id(txmgmt->data,
++	    nitems(txmgmt->data), txmgmt->cur);
+ 
+ 	DNPRINTF(QWX_D_MAC, "%s: tx mgmt frame, buf id %d\n", __func__, buf_id);
+ 
+-	if (txmgmt->queued >= nitems(txmgmt->data)) {
++	if (buf_id < 0 || txmgmt->queued >= nitems(txmgmt->data)) {
+ 		m_freem(m);
+ 		return ENOSPC;
+ 	}
+ 
+ 	tx_data = &txmgmt->data[buf_id];
++    /* All error paths before successful submission leave an untagged slot. */
++    tx_data->auth_generation = 0; tx_data->auth_ticket = 0;
+ 
+ 	wh = mtod(m, struct ieee80211_frame *);
+ 	subtype = wh->i_fc[0] & IEEE80211_FC0_SUBTYPE_MASK;
+@@ -25978,16 +26719,46 @@
+ 		}
+ 	}
+ 
+-	ret = qwx_wmi_mgmt_send(sc, arvif, pdev_id, buf_id, m, tx_data);
++    uint32_t cookie=buf_id;
++    if (generation) {
++        /* Match Linux's bounded firmware descriptor namespace. The previous
++         * high-bit generation marker was not echoed by WCN6855 (0x40000008
++         * returned as 8). Never alias a purged ID until its completion arrives.
++         * Internal generation/ticket remain full width and are not put on wire. */
++        unsigned row=sc->auth_tx_serial;
++        unsigned tries;
++        for (tries=0;tries<63;tries++) {
++            row=row%63+1;
++            cookie=(row<<3)|(unsigned)buf_id;
++            if (!sc->auth_tx_ids[cookie]) break;
++        }
++        if (tries==63) {ret=ENOSPC;goto err_free_mgmt;}
++        sc->auth_tx_serial=row;
++    }
++    bus_dmamap_sync(sc->sc_dmat,tx_data->map,0,
++        tx_data->map->dm_mapsize,BUS_DMASYNC_PREWRITE);
++	ret = qwx_wmi_mgmt_send(sc, arvif, pdev_id, cookie, m, tx_data);
+ 	if (ret) {
+ 		printf("%s: failed to send mgmt frame: %d\n",
+ 		    sc->sc_dev.dv_xname, ret);
+-		m_freem(m);
+-		goto err_unmap_buf;
++        goto err_free_mgmt;
+ 	}
++    tx_data->mgmt_cookie=cookie;
++    if (!generation && ni->ni_chan && ni->ni_chan!=IEEE80211_CHAN_ANYC &&
++        IEEE80211_IS_CHAN_6GHZ(ni->ni_chan) &&
++        (subtype==IEEE80211_FC0_SUBTYPE_ASSOC_REQ ||
++         subtype==IEEE80211_FC0_SUBTYPE_REASSOC_REQ))
++        printf("Nfa765Wifi: ASSOC6 WMI submitted id=%u freq=%u bytes=%u sequence=%u\n",
++            cookie,ni->ni_chan->ic_freq,m->m_pkthdr.len,(mtod(m,const uint8_t *)[22]|mtod(m,const uint8_t *)[23]<<8)>>4);
++    if (generation) {
++        sc->auth_tx_ids[cookie]=1;
++        printf("Nfa765Wifi: SAE WMI submitted id=%u slot=%u generation=%llu ticket=%u\n",
++            cookie,(unsigned)buf_id,(unsigned long long)generation,ticket);
++    }
+ 	tx_data->ni = ni;
++    tx_data->auth_generation = generation; tx_data->auth_ticket = ticket;
+ 
+-	txmgmt->cur = (txmgmt->cur + 1) % nitems(txmgmt->data);
++	txmgmt->cur = (buf_id + 1) % nitems(txmgmt->data);
+ 	txmgmt->queued++;
+ 
+ 	if (txmgmt->queued >= nitems(txmgmt->data) - 1)
+@@ -25995,8 +26766,11 @@
+ 
+ 	return 0;
+ 
+-err_unmap_buf:
+-	bus_dmamap_unload(sc->sc_dmat, tx_data->map);
++err_free_mgmt:
++    bus_dmamap_sync(sc->sc_dmat,tx_data->map,0,
++        tx_data->map->dm_mapsize,BUS_DMASYNC_POSTWRITE);
++    bus_dmamap_unload(sc->sc_dmat,tx_data->map);
++    m_freem(m);
+ 	return ret;
+ }
+ 
+@@ -26024,7 +26798,7 @@
+ 	arg->notify_scan_events = WMI_SCAN_EVENT_STARTED |
+ 	    WMI_SCAN_EVENT_COMPLETED | WMI_SCAN_EVENT_BSS_CHANNEL |
+ 	    WMI_SCAN_EVENT_FOREIGN_CHAN | WMI_SCAN_EVENT_DEQUEUED;
+-	arg->scan_flags |= WMI_SCAN_CHAN_STAT_EVENT;
++	arg->scan_f_chan_stat_evnt = 1;
+ 
+ 	if (isset(sc->wmi.svc_map,
+ 	    WMI_TLV_SERVICE_PASSIVE_SCAN_START_TIME_ENHANCE))
+@@ -26258,6 +27032,10 @@
+ 	int ret = 0, num_channels, i;
+ 	uint32_t scan_timeout;
+ 	int scan_2ghz = 1, scan_5ghz = 1;
++ struct ifnet *native_ifp = &ic->ic_if;
++ struct qwzmac_scan_request native_request = {0};
++ uint32_t native_ticket = 0;
++ int own_scan = 0;
+ 
+ 	/*
+ 	 * TODO Will we need separate scan iterations on devices with
+@@ -26283,6 +27061,9 @@
+ #endif
+ 	switch (sc->scan.state) {
+ 	case ATH11K_SCAN_IDLE:
++		/* A scan breaks home-channel width confirmation even if no
++		 * beacons are delivered while off-channel. */
++		arvif->width_pending_count = 0;
+ 		sc->scan.started = 0;
+ 		sc->scan.completed = 0;
+ 		sc->scan.state = ATH11K_SCAN_STARTING;
+@@ -26302,6 +27083,16 @@
+ 	if (ret)
+ 		goto exit;
+ 
++ own_scan = 1;
++ native_ifp->if_qwzmac_scan_cache = 0;
++ native_ifp->if_qwzmac_scan_error = 0;
++ if (native_ifp->if_qwzmac_scan_pending) {
++  native_request = native_ifp->if_qwzmac_scan_request;
++  native_ticket = native_ifp->if_qwzmac_scan_ticket;
++  native_ifp->if_qwzmac_scan_active = native_ticket;
++  native_ifp->if_qwzmac_scan_pending = 0;
++  native_ifp->if_qwzmac_scan_cache = 1;
++ }
+ 	arg = malloc(sizeof(*arg), M_DEVBUF, M_ZERO | M_NOWAIT);
+ 	if (!arg) {
+ 		ret = ENOMEM;
+@@ -26312,7 +27103,15 @@
+ 	arg->vdev_id = arvif->vdev_id;
+ 	arg->scan_id = ATH11K_SCAN_ID;
+ 
+-	if (ic->ic_des_esslen != 0) {
++ if (native_ticket) {
++  if (!native_request.active) arg->scan_flags |= WMI_SCAN_FLAG_PASSIVE;
++  else {
++   arg->scan_flags &= ~WMI_SCAN_FLAG_PASSIVE;
++   arg->num_ssids = 1;
++   arg->ssid[0].length = native_request.ssid_len;
++   memcpy(arg->ssid[0].ssid, native_request.ssid, native_request.ssid_len);
++  }
++ } else if (ic->ic_des_esslen != 0) {
+ 		arg->num_ssids = 1;
+ 		arg->ssid[0].length  = ic->ic_des_esslen;
+ 		memcpy(&arg->ssid[0].ssid, ic->ic_des_essid,
+@@ -26338,11 +27137,29 @@
+ 	for (chan = &ic->ic_channels[1]; chan <= lastc; chan++) {
+ 		if (chan->ic_flags == 0)
+ 			continue;
++        if (native_ticket && native_request.restricted) {
++            unsigned c = ieee80211_chan2ieee(ic, chan);
++            if (c >= 256 || !(native_request.channels[c / 8] & (1U << (c % 8)))) continue;
++        }
+ 		if ((!scan_2ghz && IEEE80211_IS_CHAN_2GHZ(chan)) ||
+ 		    (!scan_5ghz && IEEE80211_IS_CHAN_5GHZ(chan)))
+ 			continue;
+ 		num_channels++;
+ 	}
++    unsigned six_count=0;
++    if (native_ticket) for (unsigned k=0;k<sc->sixghz.count;++k) {
++        unsigned c=sc->sixghz.channels[k].number;
++        if (!native_request.restricted || (native_request.channels6[c/8]&(1U<<(c%8)))) ++six_count;
++    }
++    num_channels+=six_count;
++	if (native_ticket && !num_channels) { ret = EINVAL; goto exit; }
++    if (six_count) {
++        /* A country response/11d update can arrive after mac_op_start sent
++         * its initial firmware table. Refresh from accepted rules on this
++         * scan worker, never from the WMI receive/IRQ callback. */
++        ret=qwx_reg_update_chan_list(sc,sc->pdevs[0].pdev_id);
++        if (ret) goto exit;
++    }
+ 	if (num_channels) {
+ 		arg->num_chan = num_channels;
+ 		arg->chan_list = mallocarray(arg->num_chan,
+@@ -26357,6 +27174,10 @@
+ 		for (chan = &ic->ic_channels[1]; chan <= lastc; chan++) {
+ 			if (chan->ic_flags == 0)
+ 				continue;
++            if (native_ticket && native_request.restricted) {
++                unsigned c = ieee80211_chan2ieee(ic, chan);
++                if (c >= 256 || !(native_request.channels[c / 8] & (1U << (c % 8)))) continue;
++            }
+ 			if ((!scan_2ghz && IEEE80211_IS_CHAN_2GHZ(chan)) ||
+ 			    (!scan_5ghz && IEEE80211_IS_CHAN_5GHZ(chan)))
+ 				continue;
+@@ -26382,6 +27203,20 @@
+ 				arg->chan_list[i++] = chan->ic_freq;
+ 			}
+ 		}
++        if (six_count) {
++            /* Channel table is passive; strict mode forbids active overrides.
++             * 110ms covers a normal 102.4ms beacon interval on non-PSC too. */
++            arg->scan_f_strict_passive_pch=1;
++            arg->dwell_time_passive_6g=110;
++            sc->sixghz.ticket=native_ticket;sc->sixghz.bss_count=0;
++            ++sc->sixghz.scan_requests;
++            for (unsigned k=0;k<sc->sixghz.count;++k) {
++                unsigned c=sc->sixghz.channels[k].number;
++                if (!native_request.restricted || (native_request.channels6[c/8]&(1U<<(c%8))))
++                    arg->chan_list[i++]=sc->sixghz.channels[k].freq;
++            }
++            printf("Nfa765Wifi: 6GHz scan ticket=%u channels=%u passive=1\n",native_ticket,six_count);
++        }
+ 	}
+ #if 0
+ 	if (req->flags & NL80211_SCAN_FLAG_RANDOM_ADDR) {
+@@ -26420,6 +27255,18 @@
+ 	timeout_add_msec(&sc->scan.timeout, scan_timeout);
+ #endif
+ exit:
++ if (own_scan && ret) {
++  sc->scan.state = ATH11K_SCAN_IDLE;
++  if (native_ifp->if_qwzmac_scan_cache) {
++   ic->ic_flags &= ~IEEE80211_F_BGSCAN;
++   native_ifp->if_qwzmac_scan_cache = 0;
++  }
++ }
++ if (native_ticket && ret) {
++  native_ifp->if_qwzmac_scan_done = native_ticket;
++  native_ifp->if_qwzmac_scan_done_error = ret;
++  native_ifp->if_qwzmac_scan_active = 0;
++ }
+ 	if (arg) {
+ 		free(arg->chan_list, M_DEVBUF,
+ 		    arg->num_chan * sizeof(*arg->chan_list));
+@@ -26686,7 +27533,7 @@
+ 		if (IEEE80211_IS_CHAN_2GHZ(chan) &&
+ 		    (pdev->cap.supported_bands & WMI_HOST_WLAN_2G_CAP))
+ 			return pdev;
+-		if (IEEE80211_IS_CHAN_5GHZ(chan) &&
++        if ((IEEE80211_IS_CHAN_5GHZ(chan) || IEEE80211_IS_CHAN_6GHZ(chan)) &&
+ 		    (pdev->cap.supported_bands & WMI_HOST_WLAN_5G_CAP))
+ 			return pdev;
+ 	}
+@@ -26763,6 +27610,8 @@
+ 	qwx_recalculate_mgmt_rate(sc, ni, arvif->vdev_id, pdev->pdev_id);
+ 	ni->ni_txrate = 0;
+ 
++	/* Reset per-AP WMM state before firmware starts transmitting. */
++	qwx_wmm_defaults(sc, ni->ni_chan);
+ 	/* Start vdev. */
+ 	ret = qwx_mac_vdev_start(sc, arvif, pdev->pdev_id);
+ 	if (ret) {
+@@ -26777,7 +27626,12 @@
+ 	 */
+ 	qwx_recalculate_mgmt_rate(sc, ni, arvif->vdev_id, pdev->pdev_id);
+ 
+-	return qwx_mac_station_add(sc, arvif, pdev->pdev_id, ni);
++	ret = qwx_wmm_apply(sc);
++	if (ret) return ret;
++    ret=qwx_mac_station_add(sc,arvif,pdev->pdev_id,ni);
++    if (!ret && IEEE80211_IS_CHAN_6GHZ(ni->ni_chan))
++        sc->bss_peer_id=((struct qwx_node *)ni)->peer_id;
++    return ret;
+ }
+ 
+ int
+@@ -26794,6 +27648,8 @@
+ 	if (ic->ic_opmode == IEEE80211_M_STA) {
+ 		ic->ic_bss->ni_txrate = 0;
+ 		nq->flags = 0;
++        nq->tx_rate_valid = 0;
++        nq->tx_rate_bps = 0;
+ 	}
+ 
+ 	peer = qwx_peer_find_by_id(sc, sc->bss_peer_id);
+@@ -26808,7 +27664,9 @@
+ 	}
+ 
+ 	qwx_clear_pn_replay_config(sc, peer);
+-	qwx_clear_hwkeys(sc, peer);
++	ret = qwx_clear_hwkeys(sc, peer);
++	if (ret)
++		return ret;
+ 
+ 	ret = qwx_mac_station_remove(sc, arvif, pdev_id, peer);
+ 	if (ret)
+@@ -26885,42 +27743,11 @@
+ qwx_peer_assoc_h_phymode(struct qwx_softc *sc, struct ieee80211_node *ni,
+     struct peer_assoc_params *arg)
+ {
+-	struct ieee80211com *ic = &sc->sc_ic;
+-	enum wmi_phy_mode phymode;
+-	uint8_t sco;
+-
+-	switch (ic->ic_curmode) {
+-	case IEEE80211_MODE_11A:
+-		phymode = MODE_11A;
+-		break;
+-	case IEEE80211_MODE_11B:
+-		phymode = MODE_11B;
+-		break;
+-	case IEEE80211_MODE_11G:
+-		phymode = MODE_11G;
+-		break;
+-	case IEEE80211_MODE_11N:
+-		sco = IEEE80211_HTOP0_SCO_SCN;
+-		if (IEEE80211_CHAN_40MHZ_ALLOWED(ni->ni_chan) &&
+-		    ieee80211_node_supports_ht_chan40(ni))
+-			sco = ni->ni_htop0 & IEEE80211_HTOP0_SCO_MASK;
+-		if (sco == IEEE80211_HTOP0_SCO_SCA ||
+-		    sco == IEEE80211_HTOP0_SCO_SCB)
+-			phymode = IEEE80211_IS_CHAN_5GHZ(ni->ni_chan) ?
+-			    MODE_11NA_HT40 : MODE_11NG_HT40;
+-		else
+-			phymode = IEEE80211_IS_CHAN_5GHZ(ni->ni_chan) ?
+-			    MODE_11NA_HT20 : MODE_11NG_HT20;
+-		break;
+-	default:
+-		phymode = MODE_UNKNOWN;
+-		break;
+-	}
+-
+-	DNPRINTF(QWX_D_MAC, "%s: peer %s phymode %s\n", __func__,
+-	    ether_sprintf(ni->ni_macaddr), qwx_wmi_phymode_str(phymode));
+-
+-	arg->peer_phymode = phymode;
++    struct wmi_channel_arg channel;
++    if (!qwx_phy_peer_channel(sc, ni, &channel))
++        arg->peer_phymode = MODE_UNKNOWN;
++    else
++        arg->peer_phymode = channel.mode;
+ }
+ 
+ /*
+@@ -26975,8 +27802,8 @@
+ 		return;
+ 
+ 	sco = IEEE80211_HTOP0_SCO_SCN;
+-	if (IEEE80211_CHAN_40MHZ_ALLOWED(ni->ni_chan) &&
+-	    ieee80211_node_supports_ht_chan40(ni))
++    struct wmi_channel_arg planned;
++	if (qwx_phy_peer_channel(sc, ni, &planned) >= 40)
+ 		sco = ni->ni_htop0 & IEEE80211_HTOP0_SCO_MASK;
+ 
+ 	arg->ht_flag = true;
+@@ -27071,9 +27898,9 @@
+ 	qwx_peer_assoc_h_rates(ni, arg);
+ 	qwx_peer_assoc_h_phymode(sc, ni, arg);
+ 	qwx_peer_assoc_h_ht(sc, arvif, ni, arg);
++    qwx_peer_assoc_h_vht(sc, arvif, ni, arg);
++    qwx_peer_assoc_h_he(sc, arvif, ni, arg);
+ #if 0
+-	qwx_peer_assoc_h_vht(sc, arvif, ni, arg);
+-	qwx_peer_assoc_h_he(sc, arvif, ni, arg);
+ 	qwx_peer_assoc_h_he_6ghz(sc, arvif, ni, arg);
+ #endif
+ 	qwx_peer_assoc_h_qos(sc, arvif, ni, arg);
+@@ -27095,7 +27922,7 @@
+ 	struct ieee80211_node *ni = ic->ic_bss;
+ 	struct qwx_node *nq = (struct qwx_node *)ic->ic_bss;
+ 	int pdev_id = 0; /* TODO: derive pdev ID somehow? */
+-	struct peer_assoc_params peer_arg;
++	struct peer_assoc_params peer_arg = {};
+ 	uint32_t old_phymode;
+ 	enum wmi_peer_chwidth chwidth;
+ 	int ret;
+@@ -27104,13 +27931,33 @@
+ 
+ 	qwx_peer_assoc_h_phymode(sc, ni, &peer_arg);
+ 	qwx_peer_assoc_h_ht(sc, arvif, ni, &peer_arg);
++    qwx_peer_assoc_h_vht(sc, arvif, ni, &peer_arg);
++    qwx_peer_assoc_h_he(sc, arvif, ni, &peer_arg);
+ 
+-	if (peer_arg.bw_40)
++	if (peer_arg.bw_160)
++        chwidth = WMI_PEER_CHWIDTH_160MHZ;
++    else if (peer_arg.bw_80)
++        chwidth = WMI_PEER_CHWIDTH_80MHZ;
++    else if (peer_arg.bw_40)
+ 		chwidth = WMI_PEER_CHWIDTH_40MHZ;
+ 	else
+ 		chwidth = WMI_PEER_CHWIDTH_20MHZ;
+ 
+-	if (nq->chwidth == chwidth)
++    struct wmi_channel_arg planned;
++    if (!qwx_phy_channel(sc, ni, &planned)) return;
++    if (qwx_phy_width_change(sc, ni, qwzmac_nsecuptime())) {
++        nq->tx_rate_valid = 0;
++        nq->tx_rate_bps = 0;
++        if (ic->ic_state == IEEE80211_S_RUN &&
++            !test_bit(ATH11K_FLAG_CRASH_FLUSH, sc->sc_flags))
++            task_add(systq, &sc->init_task);
++        return;
++    }
++    /* Keep the original firmware width while a downgrade is being confirmed.
++     * Never partially change peer parameters underneath the active VDEV. */
++    if (arvif->started_phymode != planned.mode ||
++        arvif->started_center_freq != planned.band_center_freq1) return;
++	if (nq->chwidth == chwidth && old_phymode == peer_arg.peer_phymode)
+ 		return;
+ 
+ 	if (nq->chwidth < chwidth) {
+@@ -27382,7 +28229,22 @@
+ 	struct peer_assoc_params peer_arg;
+ 	int ret;
+ 
+-	/* Update peer again to apply HT and VHT settings. */
++	/* Reconcile the pre-auth channel with the association response. The
++     * AP may decline HE/VHT or restrict bandwidth. Restart only if needed. */
++    struct wmi_channel_arg negotiated;
++    if (!qwx_phy_channel(sc, ni, &negotiated)) return EINVAL;
++    if (arvif->started_phymode != negotiated.mode ||
++        arvif->started_center_freq != negotiated.band_center_freq1) {
++        ret = qwx_mac_vdev_restart(sc, arvif, pdev_id);
++        if (ret) return ret;
++    }
++    /* Apply association-response WMM, also after a bandwidth restart. */
++    ret = qwx_wmm_apply(sc);
++    if (ret) return ret;
++    nq->tx_rate_valid = 0;
++    nq->tx_rate_bps = 0;
++
++    /* Update peer again to apply negotiated HT/VHT/HE settings. */
+ 	qwx_peer_assoc_prepare(sc, arvif, ni, &peer_arg, 1);
+ 
+ 	peer_arg.is_assoc = 1;
+@@ -27418,7 +28280,11 @@
+ 	}
+ 
+ 	nq->phymode = peer_arg.peer_phymode;
+-	if (peer_arg.bw_40)
++	if (peer_arg.bw_160)
++        nq->chwidth = WMI_PEER_CHWIDTH_160MHZ;
++    else if (peer_arg.bw_80)
++        nq->chwidth = WMI_PEER_CHWIDTH_80MHZ;
++    else if (peer_arg.bw_40)
+ 		nq->chwidth = WMI_PEER_CHWIDTH_40MHZ;
+ 	else
+ 		nq->chwidth = WMI_PEER_CHWIDTH_20MHZ;
+@@ -27432,6 +28298,7 @@
+ 	}
+ 
+ 	arvif->is_up = 1;
++    ++sc->phy_diag.run_entries;
+ #if 0
+ 	arvif->rekey_data.enable_offload = 0;
+ #endif
+@@ -27471,6 +28338,8 @@
+ 	if (ic->ic_opmode == IEEE80211_M_STA) {
+ 		ic->ic_bss->ni_txrate = 0;
+ 		nq->flags = 0;
++        nq->tx_rate_valid = 0;
++        nq->tx_rate_bps = 0;
+ 	}
+ 
+ 	ret = qwx_wmi_vdev_down(sc, arvif->vdev_id, pdev_id);
+@@ -27510,6 +28379,7 @@
+ 
+ 	task_set(&sc->init_task, qwx_init_task, sc);
+ 	task_set(&sc->newstate_task, qwx_newstate_task, sc);
++	task_set(&sc->wmm_task, qwx_wmm_task, sc);
+ 	task_set(&sc->setkey_task, qwx_setkey_task, sc);
+ 	task_set(&sc->ba_task, qwx_ba_task, sc);
+ 	task_set(&sc->bgscan_task, qwx_bgscan_task, sc);
+diff -ruN upstream/openbsd/sys/dev/ic/qwxreg.h openbsd/sys/dev/ic/qwxreg.h
+--- upstream/openbsd/sys/dev/ic/qwxreg.h	2026-11-04 00:47:04
++++ openbsd/sys/dev/ic/qwxreg.h	2026-11-06 15:09:57
+@@ -2472,7 +2472,7 @@
+ 	uint32_t sched_params;
+ 	uint32_t twt_ap_pdev_count;
+ 	uint32_t twt_ap_sta_count;
+-#ifdef notyet /* 6 GHz support */
++/* Linux v6.6 resource extension, including regulatory event negotiation. */
+ 	uint32_t max_nlo_ssids;
+ 	uint32_t num_pkt_filters;
+ 	uint32_t num_max_sta_vdevs;
+@@ -2485,7 +2485,6 @@
+ 	uint32_t max_rnr_neighbours;
+ 	uint32_t ema_max_vap_cnt;
+ 	uint32_t ema_max_profile_period;
+-#endif
+ } __packed;
+ 
+ struct wmi_service_ready_event {
+diff -ruN upstream/openbsd/sys/dev/ic/qwxvar.h openbsd/sys/dev/ic/qwxvar.h
+--- upstream/openbsd/sys/dev/ic/qwxvar.h	2026-11-04 00:47:04
++++ openbsd/sys/dev/ic/qwxvar.h	2026-11-07 00:28:57
+@@ -33,8 +33,8 @@
+  * ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+  */
+ 
+-#ifdef QWX_DEBUG
+-#define DPRINTF(x...)		do { if (qwx_debug) printf(x); } while(0)
++#if defined(QWX_DEBUG) || defined(NFA_TARGETED_DEBUG)
++#define DPRINTF(x...)		do { if (qwx_debug & 0x1ffU) printf(x); } while(0)
+ #define DNPRINTF(n,x...)	do { if (qwx_debug & n) printf(x); } while(0)
+ #define	QWX_D_MISC		0x00000001
+ #define	QWX_D_MHI		0x00000002
+@@ -868,6 +868,8 @@
+ 	struct qwx_rx_msdu rx_msdu;
+ };
+ 
++#include <qwzmac/tx_trace.h>
++
+ struct qwx_tx_data {
+ 	struct ieee80211_node *ni;
+ 	struct mbuf	*m;
+@@ -875,8 +877,21 @@
+ 	uint8_t eid;
+ 	uint8_t flags;
+ 	uint32_t cipher;
++	uint64_t submitted_ns;
++	/* Only management descriptors use these. Cleared before descriptor reuse. */
++	uint64_t auth_generation;
++	uint32_t auth_ticket;
++    uint32_t mgmt_cookie;
++	struct qwzmac_tx_stamp tx_debug;
+ };
+ 
++struct qwx_softc;
++int qwx_6_join_start(struct qwx_softc *);
++uint8_t qwx_parse_mpdudensity(uint8_t);
++struct ath11k_peer *qwx_peer_find_by_id(struct qwx_softc *, uint16_t);
++int qwx_auth_mgmt_tx(struct qwx_softc *, struct ieee80211_node *,
++    struct mbuf *, uint64_t, uint32_t);
++
+ struct qwx_ce_ring {
+ 	/* Number of entries in this ring; must be power of 2 */
+ 	unsigned int nentries;
+@@ -1656,6 +1671,10 @@
+ 	int queued;
+ };
+ 
++#include <qwzmac/phy_diag.h>
++#include <qwzmac/flow_diag.h>
++#include <qwzmac/sixghz.h>
++
+ struct qwx_vif {
+ 	uint32_t vdev_id;
+ 	enum wmi_vdev_type vdev_type;
+@@ -1689,6 +1708,12 @@
+ 
+ 	bool is_started;
+ 	bool is_up;
++	enum wmi_phy_mode started_phymode;
++	uint32_t started_center_freq;
++    unsigned started_width;
++    unsigned width_pending, width_pending_center, width_pending_count;
++    uint64_t width_pending_since;
++    int width_recovery_queued;
+ 	bool ftm_responder;
+ 	bool spectral_enabled;
+ 	bool ps;
+@@ -1823,6 +1848,7 @@
+ };
+ 
+ struct qwx_softc {
++	int nfa_ce_live; /* only clear after device reset / DMA stop */
+ 	struct device			sc_dev;
+ 	struct ieee80211com		sc_ic;
+ 	uint32_t			sc_flags;
+@@ -1836,6 +1862,7 @@
+ 	struct refcnt		task_refs;
+ 	struct taskq		*sc_nswq;
+ 	struct task		newstate_task;
++	struct task wmm_task; /* serialized with state changes, reference-counted */
+ 	enum ieee80211_state	ns_nstate;
+ 	int			ns_arg;
+ 
+@@ -1857,6 +1884,13 @@
+ 
+ 	int install_key_done;
+ 	int install_key_status;
++	/* No transaction cookie is echoed by WMI. After a timeout reject all
++	 * further key commands/completions until a fresh firmware boot. */
++	int install_key_pending;
++	int install_key_desynced;
++	uint32_t install_key_vdev_id;
++	uint32_t install_key_idx;
++	uint8_t install_key_macaddr[IEEE80211_ADDR_LEN];
+ 
+ 	/* Task for firmware BlockAck setup/teardown and its arguments. */
+ 	struct task		ba_task;
+@@ -1867,6 +1901,7 @@
+ 	struct task set_cc_task;
+ 
+ 	enum ath11k_11d_state	state_11d;
++	bool			regdom_set_by_user;
+ 	int			completed_11d_scan;
+ 	uint32_t		vdev_id_11d_scan;
+ 	struct {
+@@ -2010,6 +2045,19 @@
+ 	} sc_txtapu;
+ #define sc_txtap	sc_txtapu.th
+ 	int			sc_txtap_len;
++    struct qwzmac_6_state sixghz;
++    struct qwzmac_scan_bss six_join_bss;
++    unsigned six_join_pending;
++    uint32_t auth_tx_serial; /* next bounded WMI descriptor row */
++    /* Linux ath11k uses descriptor IDs below 512. 0..7 remain legacy slots.
++     * 0=free, 1=in flight, 2=purged awaiting its old firmware completion. */
++    uint8_t auth_tx_ids[512];
++    struct qwzmac_phy_diagnostics phy_diag;
++    struct qwzmac_flow_diagnostics flow_diag;
++    struct qwzmac_tx_trace tx_trace;
++    unsigned rx_poll_budget;
++    uint8_t phy_retry_bssid[IEEE80211_ADDR_LEN];
++    unsigned phy_retry_width;
+ };
+ 
+ int	qwx_ce_intr(void *);
+@@ -2037,6 +2085,10 @@
+ void	qwx_bgscan_done(struct ieee80211com *,
+ 	    struct ieee80211_node_switch_bss_arg *, size_t);
+ void	qwx_updatechan(struct ieee80211com *);
++void qwx_updateedca(struct ieee80211com *);
++void qwx_wmm_task(void *);
++void qwx_wmm_defaults(struct qwx_softc *, struct ieee80211_channel *);
++int qwx_wmm_apply(struct qwx_softc *);
+ 
+ struct qwx_node {
+ 	struct ieee80211_node ni;
+@@ -2046,7 +2098,26 @@
+ #define QWX_NODE_FLAG_HAVE_GROUP_KEY	0x02
+ 	uint32_t phymode;
+ 	enum wmi_peer_chwidth chwidth;
++	/* Last complete HTT USER_RATE sample, including real NSS/BW/GI. */
++	uint64_t tx_rate_bps;
++	unsigned tx_phy, tx_width, tx_mcs, tx_nss, tx_gi_ns;
++    unsigned tx_ru_tones;
++    uint64_t tx_rate_time;
++	int tx_rate_valid;
+ };
++
++void qwx_phy_setup_caps(struct qwx_softc *);
++void qwx_phy_setup_channels(struct qwx_softc *);
++void qwx_phy_reg_channels(struct qwx_softc *, const struct cur_regulatory_info *);
++unsigned qwx_phy_channel_advertised(struct qwx_softc *, struct ieee80211_node *, struct wmi_channel_arg *);
++int qwx_phy_width_change(struct qwx_softc *, struct ieee80211_node *, uint64_t);
++unsigned qwx_phy_channel(struct qwx_softc *, struct ieee80211_node *, struct wmi_channel_arg *);
++unsigned qwx_phy_peer_channel(struct qwx_softc *, struct ieee80211_node *, struct wmi_channel_arg *);
++void qwx_phy_association_failed(struct qwx_softc *, struct ieee80211_node *);
++void qwx_peer_assoc_h_vht(struct qwx_softc *, struct qwx_vif *, struct ieee80211_node *, struct peer_assoc_params *);
++void qwx_peer_assoc_h_he(struct qwx_softc *, struct qwx_vif *, struct ieee80211_node *, struct peer_assoc_params *);
++void qwx_phy_ppdu(struct qwx_softc *, struct mbuf *);
++struct qwx_pdev *qwx_get_pdev_for_chan(struct qwx_softc *, struct ieee80211_channel *);
+ 
+ struct ieee80211_node *qwx_node_alloc(struct ieee80211com *);
+ int	qwx_set_key(struct ieee80211com *, struct ieee80211_node *,
+diff -ruN upstream/openbsd/sys/dev/pci/if_qwx_pci.c openbsd/sys/dev/pci/if_qwx_pci.c
+--- upstream/openbsd/sys/dev/pci/if_qwx_pci.c	2026-11-04 00:49:33
++++ openbsd/sys/dev/pci/if_qwx_pci.c	2026-11-05 04:59:33
+@@ -1128,10 +1128,10 @@
+ 	ic->ic_set_key = qwx_set_key;
+ 	ic->ic_delete_key = qwx_delete_key;
+ 	ic->ic_updatechan = qwx_updatechan;
++	ic->ic_updateedca = qwx_updateedca;
+ #if 0
+ 	ic->ic_updateprot = qwx_updateprot;
+ 	ic->ic_updateslot = qwx_updateslot;
+-	ic->ic_updateedca = qwx_updateedca;
+ 	ic->ic_updatedtim = qwx_updatedtim;
+ #endif
+ 	ic->ic_ampdu_rx_start = qwx_ampdu_rx_start;
+@@ -1213,6 +1213,9 @@
+ 		psc->amss_vec = NULL;
+ 	}
+ 
++    if (psc->rddm_data) { qwx_dmamem_free(sc->sc_dmat,psc->rddm_data); psc->rddm_data=NULL; }
++    if (psc->rddm_vec) { qwx_dmamem_free(sc->sc_dmat,psc->rddm_vec); psc->rddm_vec=NULL; }
++
+ 	return 0;
+ }
+ 
+@@ -1235,6 +1238,14 @@
+ 
+ 	for (i = 0; i < nitems(psc->xfer_rings); i++) {
+ 		struct qwx_pci_xfer_ring *ring = &psc->xfer_rings[i];
++        for (unsigned j=0;j<ring->num_elements;++j) {
++            struct qwx_xfer_data *xfer=&ring->data[j];
++            if (xfer->map) {
++                bus_dmamap_unload(sc->sc_dmat,xfer->map);
++                bus_dmamap_destroy(sc->sc_dmat,xfer->map); xfer->map=NULL;
++            }
++            if (xfer->m) { m_freem(xfer->m); xfer->m=NULL; }
++        }
+ 		if (ring->dmamem) {
+ 			qwx_dmamem_free(sc->sc_dmat, ring->dmamem);
+ 			ring->dmamem = NULL;
+@@ -1579,6 +1590,9 @@
+ void
+ qwx_pcic_ce_irq_enable(struct qwx_softc *sc, uint16_t ce_id)
+ {
++	/* Software demultiplexing uses this mask in single-MSI mode too. */
++	sc->msi_ce_irqmask |= (1U << ce_id);
++
+ 	/* In case of one MSI vector, we handle irq enable/disable in a
+ 	 * uniform way since we only have one irq
+ 	 */
+@@ -1586,12 +1600,15 @@
+ 		return;
+ 
+ 	/* OpenBSD PCI stack does not yet implement MSI interrupt masking. */
+-	sc->msi_ce_irqmask |= (1U << ce_id);
++
+ }
+ 
+ void
+ qwx_pcic_ce_irq_disable(struct qwx_softc *sc, uint16_t ce_id)
+ {
++	/* Software demultiplexing uses this mask in single-MSI mode too. */
++	sc->msi_ce_irqmask &= ~(1U << ce_id);
++
+ 	/* In case of one MSI vector, we handle irq enable/disable in a
+ 	 * uniform way since we only have one irq
+ 	 */
+@@ -1599,7 +1616,7 @@
+ 		return;
+ 
+ 	/* OpenBSD PCI stack does not yet implement MSI interrupt masking. */
+-	sc->msi_ce_irqmask &= ~(1U << ce_id);
++
+ }
+ 
+ void
+@@ -2509,6 +2526,8 @@
+ 	qwx_mhi_stop(sc);
+ 	clear_bit(ATH11K_FLAG_DEVICE_INIT_DONE, sc->sc_flags);
+ 	qwx_pci_sw_reset(sc, false);
++	sc->nfa_ce_live = 0;
++	qwx_ce_cleanup_pipes(sc);
+ }
+ 
+ void
+@@ -3606,11 +3625,6 @@
+ 	int i, timeout;
+ 	const uint32_t msecs = 100, retries = 20;
+ 	uint8_t *rddm;
+-	struct nameidata nd;
+-	struct vnode *vp = NULL;
+-	struct iovec iov[3];
+-	struct uio uio;
+-	char path[PATH_MAX];
+ 	int error = 0;
+ 
+ 	if (psc->rddm_data == NULL) {
+@@ -3642,48 +3656,7 @@
+ 	}
+ 	DPRINTF("\n");
+ 
+-	DPRINTF("%s: sleeping for 30 seconds to allow userland to boot\n", __func__);
+-	tsleep_nsec(&psc->rddm_data, 0, "qwxrddm", SEC_TO_NSEC(30));
+-
+-	snprintf(path, sizeof(path), "/root/%s-rddm.bin", sc->sc_dev.dv_xname);
+-	DPRINTF("%s: saving RDDM to %s\n", __func__, path);
+-	NDINIT(&nd, 0, 0, UIO_SYSSPACE, path, curproc);
+-	nd.ni_pledge = PLEDGE_CPATH | PLEDGE_WPATH;
+-	nd.ni_unveil = UNVEIL_CREATE | UNVEIL_WRITE;
+-	error = vn_open(&nd, FWRITE | O_CREAT | O_NOFOLLOW | O_TRUNC,
+-	    S_IRUSR | S_IWUSR);
+-	if (error) {
+-		DPRINTF("%s: vn_open: error %d\n", __func__, error);
+-		goto done;
+-	}
+-	vp = nd.ni_vp;
+-	VOP_UNLOCK(vp);
+-
+-	iov[0].iov_base = (void *)rddm;
+-	iov[0].iov_len = len;
+-	iov[1].iov_len = 0;
+-	uio.uio_iov = &iov[0];
+-	uio.uio_offset = 0;
+-	uio.uio_segflg = UIO_SYSSPACE;
+-	uio.uio_rw = UIO_WRITE;
+-	uio.uio_resid = len;
+-	uio.uio_iovcnt = 1;
+-	uio.uio_procp = curproc;
+-	error = vget(vp, LK_EXCLUSIVE | LK_RETRY);
+-	if (error) {
+-		DPRINTF("%s: vget: error %d\n", __func__, error);
+-		goto done;
+-	}
+-	error = VOP_WRITE(vp, &uio, IO_UNIT|IO_APPEND, curproc->p_ucred);
+-	vput(vp);
+-	if (error)
+-		DPRINTF("%s: VOP_WRITE: error %d\n", __func__, error);
+-	#if 0
+-	error = vn_close(vp, FWRITE, curproc->p_ucred, curproc);
+-	if (error)
+-		DPRINTF("%s: vn_close: error %d\n", __func__, error);
+-	#endif
+-done:
++	/* QWZMAC: raw crash dump export is not implemented on macOS. */
+ 	qwx_dmamem_free(sc->sc_dmat, psc->rddm_data);
+ 	qwx_dmamem_free(sc->sc_dmat, psc->rddm_vec);
+ 	psc->rddm_data = NULL;
+@@ -4259,7 +4232,9 @@
+ 		for (i = 0; i < sc->hw_params.ce_count; i++) {
+ 			struct qwx_ce_pipe *ce_pipe = &sc->ce.ce_pipe[i];
+ 
+-			if (qwx_ce_intr(ce_pipe))
++			if (test_bit(ATH11K_FLAG_CE_IRQ_ENABLED, sc->sc_flags) &&
++			    (sc->msi_ce_irqmask & (1U << i)) &&
++			    qwx_ce_intr(ce_pipe))
+ 				ret = 1;
+ 		}
+ 
+diff -ruN upstream/openbsd/sys/net80211/ieee80211.c openbsd/sys/net80211/ieee80211.c
+--- upstream/openbsd/sys/net80211/ieee80211.c	2026-11-04 00:47:05
++++ openbsd/sys/net80211/ieee80211.c	2026-11-06 19:19:14
+@@ -256,8 +256,16 @@
+ ieee80211_chan2ieee(struct ieee80211com *ic, const struct ieee80211_channel *c)
+ {
+ 	struct ifnet *ifp = &ic->ic_if;
+-	if (ic->ic_channels <= c && c <= &ic->ic_channels[IEEE80211_CHAN_MAX])
+-		return c - ic->ic_channels;
++    /* uintptr_t comparisons are defined even for a pointer in the separate
++     * 6 GHz array. Never reinterpret that channel as a legacy bitmap index. */
++    uintptr_t p=(uintptr_t)c;
++    uintptr_t low=(uintptr_t)&ic->ic_channels[0];
++    uintptr_t high=(uintptr_t)&ic->ic_channels[IEEE80211_CHAN_MAX];
++    if (p>=low && p<=high && (p-low)%sizeof(*c)==0)
++        return (p-low)/sizeof(*c);
++    low=(uintptr_t)&ic->ic_channels6[0];high=(uintptr_t)&ic->ic_channels6[233];
++    if (p>=low && p<=high && (p-low)%sizeof(*c)==0)
++        return (p-low)/sizeof(*c);
+ 	else if (c == IEEE80211_CHAN_ANYC)
+ 		return IEEE80211_CHAN_ANY;
+ 
+diff -ruN upstream/openbsd/sys/net80211/ieee80211_crypto.c openbsd/sys/net80211/ieee80211_crypto.c
+--- upstream/openbsd/sys/net80211/ieee80211_crypto.c	2026-11-04 00:49:33
++++ openbsd/sys/net80211/ieee80211_crypto.c	2026-11-06 17:46:17
+@@ -401,7 +401,7 @@
+ 	memcpy(&buf[12], ret ? anonce : snonce, EAPOL_KEY_NONCE_LEN);
+ 	memcpy(&buf[44], ret ? snonce : anonce, EAPOL_KEY_NONCE_LEN);
+ 
+-	if (ieee80211_is_sha256_akm(akm)) {
++	if (ieee80211_is_sha256_akm(akm) || akm == IEEE80211_AKM_SAE) {
+ 		ieee80211_kdf(pmk, IEEE80211_PMK_LEN, "Pairwise key expansion",
+ 		    22 /* KDF omits \0 */, buf, sizeof buf, (u_int8_t *)ptk,
+ 		    /* expected output size of 48 is mixed into hash */
+@@ -470,16 +470,23 @@
+  * Confirmation Key (KCK).  The hash function can be HMAC-MD5, HMAC-SHA1
+  * or AES-128-CMAC depending on the EAPOL-Key Key Descriptor Version.
+  */
+-void
+-ieee80211_eapol_key_mic(struct ieee80211_eapol_key *key, const u_int8_t *kck)
++int
++ieee80211_eapol_key_mic(struct ieee80211_eapol_key *key, const u_int8_t *kck,
++    enum ieee80211_akm akm)
+ {
+ 	u_int8_t digest[SHA1_DIGEST_LENGTH];
+ 	ANY_CTX ctx;	/* XXX off stack? */
+ 	u_int len;
+ 
+ 	len = BE_READ_2(key->len) + 4;
++	unsigned descriptor = BE_READ_2(key->info) & EAPOL_KEY_VERSION_MASK;
++	/* hostap wpa_eapol_key_mic(): SAE AKM-defined version 0 is AES-CMAC.
++	 * A zero descriptor must never become valid for a legacy WPA2 AKM. */
++	if ((akm == IEEE80211_AKM_SAE && descriptor != 0) ||
++	    (!descriptor && akm != IEEE80211_AKM_SAE))
++		return 1;
+ 
+-	switch (BE_READ_2(key->info) & EAPOL_KEY_VERSION_MASK) {
++	switch (descriptor) {
+ 	case EAPOL_KEY_DESC_V1:
+ 		HMAC_MD5_Init(&ctx.md5, kck, 16);
+ 		HMAC_MD5_Update(&ctx.md5, (u_int8_t *)key, len);
+@@ -492,13 +499,19 @@
+ 		/* truncate HMAC-SHA1 to its 128 MSBs */
+ 		memcpy(key->mic, digest, EAPOL_KEY_MIC_LEN);
+ 		break;
++	case 0: /* SAE, checked above */
+ 	case EAPOL_KEY_DESC_V3:
+ 		AES_CMAC_Init(&ctx.cmac);
+ 		AES_CMAC_SetKey(&ctx.cmac, kck);
+ 		AES_CMAC_Update(&ctx.cmac, (u_int8_t *)key, len);
+ 		AES_CMAC_Final(key->mic, &ctx.cmac);
+ 		break;
++	default:
++		return 1;
+ 	}
++	explicit_bzero(&ctx, sizeof(ctx));
++	explicit_bzero(digest, sizeof(digest));
++	return 0;
+ }
+ 
+ /*
+@@ -507,13 +520,16 @@
+  */
+ int
+ ieee80211_eapol_key_check_mic(struct ieee80211_eapol_key *key,
+-    const u_int8_t *kck)
++    const u_int8_t *kck, enum ieee80211_akm akm)
+ {
+ 	u_int8_t mic[EAPOL_KEY_MIC_LEN];
+ 
+ 	memcpy(mic, key->mic, EAPOL_KEY_MIC_LEN);
+ 	memset(key->mic, 0, EAPOL_KEY_MIC_LEN);
+-	ieee80211_eapol_key_mic(key, kck);
++	if (ieee80211_eapol_key_mic(key, kck, akm) != 0) {
++		memcpy(key->mic, mic, sizeof(mic));
++		return 1;
++	}
+ 
+ 	return timingsafe_bcmp(key->mic, mic, EAPOL_KEY_MIC_LEN) != 0;
+ }
+@@ -558,6 +574,7 @@
+ 		rc4_skip(&ctx.rc4, RC4STATE);
+ 		rc4_crypt(&ctx.rc4, data, data, len);
+ 		break;
++	case 0: /* SAE's AKM-defined AES Key Wrap */
+ 	case EAPOL_KEY_DESC_V2:
+ 	case EAPOL_KEY_DESC_V3:
+ 		if (len < 16 || (len & 7) != 0) {
+@@ -586,7 +603,7 @@
+  */
+ int
+ ieee80211_eapol_key_decrypt(struct ieee80211_eapol_key *key,
+-    const u_int8_t *kek)
++    const u_int8_t *kek, enum ieee80211_akm akm)
+ {
+ 	union {
+ 		struct rc4_ctx rc4;
+@@ -599,8 +616,12 @@
+ 	len  = BE_READ_2(key->paylen);
+ 	info = BE_READ_2(key->info);
+ 	data = (u_int8_t *)(key + 1);
++	unsigned descriptor = info & EAPOL_KEY_VERSION_MASK;
++	if ((akm == IEEE80211_AKM_SAE && descriptor != 0) ||
++	    (!descriptor && akm != IEEE80211_AKM_SAE))
++		return 1;
+ 
+-	switch (info & EAPOL_KEY_VERSION_MASK) {
++	switch (descriptor) {
+ 	case EAPOL_KEY_DESC_V1:
+ 		/* concatenate the EAPOL-Key IV field and the KEK */
+ 		memcpy(keybuf, key->iv, EAPOL_KEY_IV_LEN);
+@@ -611,6 +632,7 @@
+ 		rc4_skip(&ctx.rc4, RC4STATE);
+ 		rc4_crypt(&ctx.rc4, data, data, len);
+ 		return 0;
++	case 0: /* SAE uses the same AES Key Wrap as WPA2, not RC4. */
+ 	case EAPOL_KEY_DESC_V2:
+ 	case EAPOL_KEY_DESC_V3:
+ 		/* Key Data Length must be a multiple of 8 */
+@@ -627,12 +649,17 @@
+ /*
+  * Add a PMK entry to the PMKSA cache.
+  */
+-struct ieee80211_pmk *
+-ieee80211_pmksa_add(struct ieee80211com *ic, enum ieee80211_akm akm,
+-    const u_int8_t *macaddr, const u_int8_t *key, u_int32_t lifetime)
++static struct ieee80211_pmk *
++ieee80211_pmksa_store(struct ieee80211com *ic, enum ieee80211_akm akm,
++    const u_int8_t *macaddr, const u_int8_t *key, u_int32_t lifetime,
++    const u_int8_t *sae_pmkid)
+ {
+ 	struct ieee80211_pmk *pmk;
+ 
++	/* SAE PMKID is derived from the commit scalars, not HMAC(PMK,MACs). */
++	if (akm == IEEE80211_AKM_SAE && sae_pmkid == NULL)
++		return NULL;
++
+ 	/* check if an entry already exists for this (STA,AKMP) */
+ 	TAILQ_FOREACH(pmk, &ic->ic_pmksa, pmk_next) {
+ 		if (pmk->pmk_akm == akm &&
+@@ -649,6 +676,10 @@
+ 	}
+ 	memcpy(pmk->pmk_key, key, IEEE80211_PMK_LEN);
+ 	pmk->pmk_lifetime = lifetime;	/* XXX not used yet */
++	if (akm == IEEE80211_AKM_SAE) {
++		memcpy(pmk->pmk_pmkid, sae_pmkid, IEEE80211_PMKID_LEN);
++		return pmk;
++	}
+ #ifndef IEEE80211_STA_ONLY
+ 	if (ic->ic_opmode == IEEE80211_M_HOSTAP) {
+ 		ieee80211_derive_pmkid(pmk->pmk_akm, pmk->pmk_key,
+@@ -660,6 +691,25 @@
+ 		    macaddr, ic->ic_myaddr, pmk->pmk_pmkid);
+ 	}
+ 	return pmk;
++}
++
++/* Caller must provide keys only after verifying the SAE peer Confirm.
++ * Authentication transport is intentionally not enabled by this cache API. */
++struct ieee80211_pmk *
++ieee80211_pmksa_add_sae(struct ieee80211com *ic, const u_int8_t *macaddr,
++    const u_int8_t *pmk, const u_int8_t *pmkid, u_int32_t lifetime)
++{
++	if (!ic || !macaddr || !pmk || !pmkid)
++		return NULL;
++	return ieee80211_pmksa_store(ic, IEEE80211_AKM_SAE, macaddr, pmk,
++	    lifetime, pmkid);
++}
++
++struct ieee80211_pmk *
++ieee80211_pmksa_add(struct ieee80211com *ic, enum ieee80211_akm akm,
++    const u_int8_t *macaddr, const u_int8_t *key, u_int32_t lifetime)
++{
++	return ieee80211_pmksa_store(ic, akm, macaddr, key, lifetime, NULL);
+ }
+ 
+ /*
+diff -ruN upstream/openbsd/sys/net80211/ieee80211_crypto.h openbsd/sys/net80211/ieee80211_crypto.h
+--- upstream/openbsd/sys/net80211/ieee80211_crypto.h	2026-11-04 00:49:33
++++ openbsd/sys/net80211/ieee80211_crypto.h	2026-11-06 17:46:17
+@@ -128,19 +128,21 @@
+ void	ieee80211_delete_key(struct ieee80211com *, struct ieee80211_node *,
+ 	    struct ieee80211_key *);
+ 
+-void	ieee80211_eapol_key_mic(struct ieee80211_eapol_key *,
+-	    const u_int8_t *);
++int	ieee80211_eapol_key_mic(struct ieee80211_eapol_key *,
++	    const u_int8_t *, enum ieee80211_akm);
+ int	ieee80211_eapol_key_check_mic(struct ieee80211_eapol_key *,
+-	    const u_int8_t *);
++	    const u_int8_t *, enum ieee80211_akm);
+ #ifndef IEEE80211_STA_ONLY
+ void	ieee80211_eapol_key_encrypt(struct ieee80211com *,
+ 	    struct ieee80211_eapol_key *, const u_int8_t *);
+ #endif
+ int	ieee80211_eapol_key_decrypt(struct ieee80211_eapol_key *,
+-	    const u_int8_t *);
++	    const u_int8_t *, enum ieee80211_akm);
+ 
+ struct	ieee80211_pmk *ieee80211_pmksa_add(struct ieee80211com *,
+ 	    enum ieee80211_akm, const u_int8_t *, const u_int8_t *, u_int32_t);
++struct	ieee80211_pmk *ieee80211_pmksa_add_sae(struct ieee80211com *,
++	    const u_int8_t *, const u_int8_t *, const u_int8_t *, u_int32_t);
+ struct	ieee80211_pmk *ieee80211_pmksa_find(struct ieee80211com *,
+ 	    struct ieee80211_node *, const u_int8_t *);
+ void	ieee80211_derive_ptk(enum ieee80211_akm, const u_int8_t *,
+diff -ruN upstream/openbsd/sys/net80211/ieee80211_input.c openbsd/sys/net80211/ieee80211_input.c
+--- upstream/openbsd/sys/net80211/ieee80211_input.c	2026-11-04 00:49:35
++++ openbsd/sys/net80211/ieee80211_input.c	2026-11-07 07:24:22
+@@ -58,6 +58,7 @@
+ 
+ #include <net80211/ieee80211_var.h>
+ #include <net80211/ieee80211_priv.h>
++#include <qwzmac/sixghz_join.h>
+ 
+ struct	mbuf *ieee80211_input_hwdecrypt(struct ieee80211com *,
+ 	    struct ieee80211_node *, struct mbuf *,
+@@ -251,6 +252,42 @@
+ 	return m;
+ }
+ 
++/* Normal unicast REO delivery already passed hardware duplicate detection.
++ * RSS may interleave A-MSDU subframes from distinct rings; SAME_SEQ cannot
++ * be compared against one shared per-TID "last sequence" in that case.
++ * Match Linux ath11k RX_FLAG_DUP_VALIDATED without bypassing PN/decryption.
++ */
++static int
++ieee80211_rx_check_seq(struct ieee80211com *ic, struct ieee80211_node *ni,
++    const struct ieee80211_frame *wh, struct ieee80211_rxinfo *rxi)
++{
++    u_int16_t *orxseq, nrxseq;
++    int hasqos = ieee80211_has_qos(wh);
++    u_int8_t tid = hasqos ? (ieee80211_get_qos(wh) & IEEE80211_QOS_TID) : 0;
++    if (!ieee80211_has_seq(wh) || ic->ic_state == IEEE80211_S_SCAN)
++        return 0;
++    if ((rxi->rxi_flags & IEEE80211_RXI_HW_DUP_VALIDATED) &&
++        (wh->i_fc[0] & IEEE80211_FC0_TYPE_MASK) == IEEE80211_FC0_TYPE_DATA &&
++        !IEEE80211_IS_MULTICAST(wh->i_addr1)) {
++        ic->ic_if.if_qwzmac_rx_hw_dup_validated++;
++        return 0;
++    }
++    nrxseq = letoh16(*(const u_int16_t *)wh->i_seq) >> IEEE80211_SEQ_SEQ_SHIFT;
++    orxseq = hasqos ? &ni->ni_qos_rxseqs[tid] : &ni->ni_rxseq;
++    if (rxi->rxi_flags & IEEE80211_RXI_SAME_SEQ) {
++        if (nrxseq != *orxseq) {
++            ic->ic_if.if_qwzmac_rx_same_seq_drops++;
++            ic->ic_stats.is_rx_dup++;
++            return 1;
++        }
++    } else if ((wh->i_fc[1] & IEEE80211_FC1_RETRY) && nrxseq == *orxseq) {
++        ic->ic_stats.is_rx_dup++;
++        return 1;
++    }
++    *orxseq = nrxseq;
++    return 0;
++}
++
+ /*
+  * Process a received frame.  The node associated with the sender
+  * should be supplied.  If nothing was found in the node table then
+@@ -273,7 +310,7 @@
+ {
+ 	struct ieee80211com *ic = (void *)ifp;
+ 	struct ieee80211_frame *wh;
+-	u_int16_t *orxseq, nrxseq, qos;
++	u_int16_t qos;
+ 	u_int8_t dir, type, subtype, tid;
+ 	int hdrlen, hasqos;
+ 
+@@ -401,29 +438,9 @@
+ 			goto err;
+ 	}
+ 
+-	/* duplicate detection (see 9.2.9) */
+-	if (ieee80211_has_seq(wh) &&
+-	    ic->ic_state != IEEE80211_S_SCAN) {
+-		nrxseq = letoh16(*(u_int16_t *)wh->i_seq) >>
+-		    IEEE80211_SEQ_SEQ_SHIFT;
+-		if (hasqos)
+-			orxseq = &ni->ni_qos_rxseqs[tid];
+-		else
+-			orxseq = &ni->ni_rxseq;
+-		if (rxi->rxi_flags & IEEE80211_RXI_SAME_SEQ) {
+-			if (nrxseq != *orxseq) {
+-				/* duplicate, silently discarded */
+-				ic->ic_stats.is_rx_dup++;
+-				goto out;
+-			}
+-		} else if ((wh->i_fc[1] & IEEE80211_FC1_RETRY) &&
+-		    nrxseq == *orxseq) {
+-			/* duplicate, silently discarded */
+-			ic->ic_stats.is_rx_dup++;
+-			goto out;
+-		}
+-		*orxseq = nrxseq;
+-	}
++	if (ieee80211_rx_check_seq(ic, ni, wh, rxi))
++		goto out;
++
+ 	if (ic->ic_state > IEEE80211_S_SCAN) {
+ 		/* Only update RSSI if driver provided a valid value. */
+ 		if (rxi->rxi_rssi != 0)
+@@ -1658,6 +1675,8 @@
+ 	u_int8_t chan, bchan, erp, wmm_qosinfo;
+ 	int has_wmm_qosinfo = 0;
+ 	int is_new;
++    int six=rxi->rxi_freq==5935 ||
++        (rxi->rxi_freq>=5955 && rxi->rxi_freq<=7115 && (rxi->rxi_freq-5955)%20==0);
+ 
+ 	/*
+ 	 * We process beacon/probe response frames for:
+@@ -1694,6 +1713,21 @@
+ 	bintval = LE_READ_2(frm); frm += 2;
+ 	capinfo = LE_READ_2(frm); frm += 2;
+ 
++    if (six) {
++        /* Scan discovery is cached by qwx. Only the active, frequency-bound
++         * 6 GHz BSS enters this legacy beacon updater. Validate all IEs first. */
++        struct qwzmac_scan_bss observed;struct qwzmac_6_profile profile;
++        if (!ic->ic_bss || !ic->ic_bss->ni_chan ||
++            !IEEE80211_IS_CHAN_6GHZ(ic->ic_bss->ni_chan) ||
++            ic->ic_bss->ni_chan->ic_freq!=rxi->rxi_freq ||
++            !IEEE80211_ADDR_EQ(wh->i_addr2,ic->ic_bss->ni_bssid) ||
++            !IEEE80211_ADDR_EQ(wh->i_addr3,ic->ic_bss->ni_bssid) ||
++            efrm-frm>sizeof(observed.ies)) return;
++        memset(&observed,0,sizeof(observed));observed.freq_mhz=rxi->rxi_freq;
++        observed.channel=qwzmac_6_number(rxi->rxi_freq);observed.capability=capinfo;
++        observed.ie_len=efrm-frm;memcpy(observed.ies,frm,observed.ie_len);
++        if (!qwzmac_6_profile(&observed,&profile)) return;
++    }
+ 	ssid = rates = xrates = edcaie = wmmie = rsnie = wpaie = tim = NULL;
+ 	htcaps = htop = vhtcaps = vhtop = hecaps = heop = csa = xcsa = NULL;
+ 	if (rxi->rxi_chan)
+@@ -1806,7 +1840,7 @@
+ 		frm += 2 + frm[1];
+ 	}
+ 	/* supported rates element is mandatory */
+-	if (rates == NULL || rates[1] > IEEE80211_RATE_MAXSIZE) {
++	if (!six && (rates == NULL || rates[1] > IEEE80211_RATE_MAXSIZE)) {
+ 		DPRINTF(("invalid supported rates element\n"));
+ 		return;
+ 	}
+@@ -1820,7 +1854,7 @@
+ #if IEEE80211_CHAN_MAX < 255
+ 	    chan > IEEE80211_CHAN_MAX ||
+ #endif
+-	    (isclr(ic->ic_chan_active, chan) &&
++	    (!six && isclr(ic->ic_chan_active, chan) &&
+ 	     ((ic->ic_caps & IEEE80211_C_SCANALL) == 0 ||
+ 	     (ic->ic_flags & IEEE80211_F_BGSCAN) == 0))) {
+ 		DPRINTF(("ignore %s with invalid channel %u\n",
+@@ -1845,7 +1879,10 @@
+ 		return;
+ 	}
+ 
+-	if ((ni = ieee80211_find_node(ic, wh->i_addr2)) == NULL) {
++    if (six) {
++        if (htcaps || htop || vhtcaps || vhtop || !hecaps || !heop) return;
++        ni=ic->ic_bss;is_new=0;
++    } else if ((ni = ieee80211_find_node(ic, wh->i_addr2)) == NULL) {
+ 		ni = ieee80211_alloc_node(ic, wh->i_addr2);
+ 		if (ni == NULL)
+ 			return;
+@@ -1868,7 +1905,7 @@
+ 	}
+ #endif
+ 
+-	ni->ni_chan = &ic->ic_channels[chan];
++	ni->ni_chan = six ? &ic->ic_channels6[chan] : &ic->ic_channels[chan];
+ 	ni->ni_flags &= ~IEEE80211_NODE_CSA;
+ 	if (csa != NULL || xcsa != NULL)
+ 		ni->ni_flags |= IEEE80211_NODE_CSA;
+@@ -1902,7 +1939,7 @@
+ 	if (ic->ic_opmode == IEEE80211_M_STA &&
+ 	    ic->ic_state == IEEE80211_S_RUN &&
+ 	    ni->ni_state == IEEE80211_STA_BSS) {
+-		int updateprot = 0;
++		int updateprot = 0, updatechan = 0;
+ 		/*
+ 		 * Check if protection mode has changed since last beacon.
+ 		 */
+@@ -1955,12 +1992,24 @@
+ 			    IEEE80211_HTOP0_SCO_SHIFT);
+ 			ic->ic_bss->ni_htop0 = ni->ni_htop0;
+ 			if (chw_last != chw || sco_last != sco) {
+-				if (ic->ic_updatechan != NULL)
+-					ic->ic_updatechan(ic);
++				updatechan = 1;
+ 			}
+ 		} else if (htop)
+ 			ic->ic_bss->ni_htop0 = ni->ni_htop0;
+ 
++        /* VHT/HE 80<->160 changes need the same firmware update as HT40.
++         * Keep the complete raw centers, including revised-160 signaling. */
++        if (ieee80211_sync_phyop(ic->ic_bss, ni, vhtop != NULL, heop != NULL))
++            updatechan = 1;
++        /* macOS confirms a shrink across multiple home-channel beacons;
++         * its driver returns immediately for an unchanged active plan. */
++        if (
++#ifndef QWZMAC
++            updatechan &&
++#endif
++            ic->ic_updatechan != NULL)
++            ic->ic_updatechan(ic);
++
+ 		/*
+ 		 * Check if AP short slot time setting has changed
+ 		 * since last beacon and give the driver a chance to
+@@ -2092,6 +2141,14 @@
+ 		memcpy(ni->ni_essid, &ssid[2], ssid[1]);
+ 	}
+ 	IEEE80211_ADDR_COPY(ni->ni_bssid, wh->i_addr3);
++#ifdef QWZMAC
++	/* QWZMAC: do not refresh WCL from old cached nodes. Tag only actual
++	 * beacons/probe responses received during the native hardware cycle.
++	 * Restart the RSSI maximum on its first frame, not across all scans. */
++	if (qwzmac_scan_observe(&ni->ni_qwzmac_scan_seen,
++	    ic->ic_if.if_qwzmac_scan_active))
++		ni->ni_rssi = rxi->rxi_rssi;
++#endif
+ 	if (ic->ic_state == IEEE80211_S_SCAN &&
+ 	    IEEE80211_IS_CHAN_5GHZ(ni->ni_chan)) {
+ 		/*
+@@ -2112,7 +2169,25 @@
+ 	ni->ni_capinfo = capinfo;
+ 	ni->ni_erp = erp;
+ 	/* NB: must be after ni_chan is setup */
+-	ieee80211_setup_rates(ic, ni, rates, xrates, IEEE80211_F_DOSORT);
++	if (!six) ieee80211_setup_rates(ic, ni, rates, xrates, IEEE80211_F_DOSORT);
++#ifdef QWZMAC
++	/* QWZMAC: WCL FirstBeacon/BEACON_INFO must describe a real associated
++	 * beacon, not a probe response or the candidate's pre-join cache. */
++	if (!isprobe && ic->ic_state == IEEE80211_S_RUN && ic->ic_bss != NULL &&
++	    IEEE80211_ADDR_EQ(wh->i_addr3, ic->ic_bss->ni_bssid) &&
++	    m->m_pkthdr.len >= 36 &&
++	    m->m_pkthdr.len <= sizeof(ic->ic_if.if_qwzmac_beacon)) {
++		ic->ic_if.if_qwzmac_beacon_length = m->m_pkthdr.len;
++		m_copydata(m, 0, m->m_pkthdr.len, ic->ic_if.if_qwzmac_beacon);
++		ic->ic_if.if_qwzmac_beacon_sequence++;
++		/* QWZMAC: like AirportItlwm/AirportMtkWlan, notify after eight
++		 * real associated beacons. The hook only queues work: WCL is never
++		 * called while net80211's spl lock is held. */
++		if ((ic->ic_if.if_qwzmac_beacon_sequence % 8) == 0 &&
++		    ic->ic_if.if_qwzmac_beacon_event != NULL)
++			ic->ic_if.if_qwzmac_beacon_event(&ic->ic_if);
++	}
++#endif
+ #ifndef IEEE80211_STA_ONLY
+ 	if (ic->ic_opmode == IEEE80211_M_IBSS && is_new && isprobe) {
+ 		/*
+@@ -2669,17 +2744,19 @@
+ 	u_int16_t capinfo, status, associd;
+ 	u_int8_t rate, wmm_qosinfo;
+ 	int has_wmm_qosinfo = 0;
++    int six=ni->ni_chan && IEEE80211_IS_CHAN_6GHZ(ni->ni_chan);
++    const uint8_t *cap6=NULL;
+ 
+ 	if (ic->ic_opmode != IEEE80211_M_STA ||
+ 	    ic->ic_state != IEEE80211_S_ASSOC) {
+ 		ic->ic_stats.is_rx_mgtdiscard++;
+-		return;
++		{ if (six) printf("Nfa765Wifi: ASSOC6 parser reject line=%u state=%u bytes=%u\n",__LINE__,ic->ic_state,m->m_len); return; }
+ 	}
+ 
+ 	/* make sure all mandatory fixed fields are present */
+ 	if (m->m_len < sizeof(*wh) + 6) {
+ 		DPRINTF(("frame too short\n"));
+-		return;
++		{ if (six) printf("Nfa765Wifi: ASSOC6 parser reject line=%u state=%u bytes=%u\n",__LINE__,ic->ic_state,m->m_len); return; }
+ 	}
+ 	wh = mtod(m, struct ieee80211_frame *);
+ 	frm = (const u_int8_t *)&wh[1];
+@@ -2688,6 +2765,7 @@
+ 	capinfo = LE_READ_2(frm); frm += 2;
+ 	status =  LE_READ_2(frm); frm += 2;
+ 	if (status != IEEE80211_STATUS_SUCCESS) {
++        if (six) printf("Nfa765Wifi: ASSOC6 AP rejected status=%u\n",status);
+ 		if (ifp->if_flags & IFF_DEBUG)
+ 			printf("%s: %sassociation failed (status %d)"
+ 			    " for %s\n", ifp->if_xname,
+@@ -2696,15 +2774,18 @@
+ 		if (ni != ic->ic_bss)
+ 			ni->ni_fails++;
+ 		ic->ic_stats.is_rx_auth_fail++;
+-		return;
++		{ if (six) printf("Nfa765Wifi: ASSOC6 parser reject line=%u state=%u bytes=%u\n",__LINE__,ic->ic_state,m->m_len); return; }
+ 	}
+ 	associd = LE_READ_2(frm); frm += 2;
++    if (six) printf("Nfa765Wifi: ASSOC6 parser status=%u aid=%u cap=0x%x\n",
++        status,associd&0x3fff,capinfo);
+ 
+ 	rates = xrates = edcaie = wmmie = htcaps = htop = NULL;
+ 	vhtcaps = vhtop = hecaps = heop = NULL;
+ 	while (frm + 2 <= efrm) {
+ 		if (frm + 2 + frm[1] > efrm) {
+ 			ic->ic_stats.is_rx_elem_toosmall++;
++            if (six) { if (six) printf("Nfa765Wifi: ASSOC6 parser reject line=%u state=%u bytes=%u\n",__LINE__,ic->ic_state,m->m_len); return; }
+ 			break;
+ 		}
+ 		switch (frm[0]) {
+@@ -2735,10 +2816,16 @@
+ 				break;
+ 			}
+ 			switch (frm[2]) {
++            case 59:
++                if (cap6 || frm[1]!=3) { if (six) printf("Nfa765Wifi: ASSOC6 parser reject line=%u state=%u bytes=%u\n",__LINE__,ic->ic_state,m->m_len); return; }
++                cap6=frm;
++                break;
+ 			case IEEE80211_ELEMID_EXT_HECAPS:
++                if (six && hecaps) { if (six) printf("Nfa765Wifi: ASSOC6 parser reject line=%u state=%u bytes=%u\n",__LINE__,ic->ic_state,m->m_len); return; }
+ 				hecaps = frm;
+ 				break;
+ 			case IEEE80211_ELEMID_EXT_HEOP:
++                if (six && heop) { if (six) printf("Nfa765Wifi: ASSOC6 parser reject line=%u state=%u bytes=%u\n",__LINE__,ic->ic_state,m->m_len); return; }
+ 				heop = frm;
+ 				break;
+ 			}
+@@ -2756,14 +2843,20 @@
+ 		}
+ 		frm += 2 + frm[1];
+ 	}
++    if (six) printf("Nfa765Wifi: ASSOC6 IEs rates=%u hecap=%u heop=%u cap6=%u ht=%u vht=%u pmf=%u\n",
++        rates!=NULL,hecaps!=NULL,heop!=NULL,cap6!=NULL,
++        htcaps!=NULL || htop!=NULL,vhtcaps!=NULL || vhtop!=NULL,
++        !!(ni->ni_flags&IEEE80211_NODE_MFP));
++    if (six && frm!=efrm) { if (six) printf("Nfa765Wifi: ASSOC6 parser reject line=%u state=%u bytes=%u\n",__LINE__,ic->ic_state,m->m_len); return; }
+ 	if (wmmie != NULL &&
+ 	    ieee80211_parse_wmm_qosinfo(wmmie, &wmm_qosinfo) == 0)
+ 		has_wmm_qosinfo = 1;
+ 	/* supported rates element is mandatory */
+-	if (rates == NULL || rates[1] > IEEE80211_RATE_MAXSIZE) {
++	if (!six && (rates == NULL || rates[1] > IEEE80211_RATE_MAXSIZE)) {
+ 		DPRINTF(("invalid supported rates element\n"));
+-		return;
++		{ if (six) printf("Nfa765Wifi: ASSOC6 parser reject line=%u state=%u bytes=%u\n",__LINE__,ic->ic_state,m->m_len); return; }
+ 	}
++    if (!six) {
+ 	rate = ieee80211_setup_rates(ic, ni, rates, xrates,
+ 	    IEEE80211_F_DOSORT | IEEE80211_F_DOFRATE | IEEE80211_F_DONEGO |
+ 	    IEEE80211_F_DODEL);
+@@ -2771,8 +2864,15 @@
+ 		DPRINTF(("rate mismatch for %s\n",
+ 		    ether_sprintf((u_int8_t *)wh->i_addr2)));
+ 		ic->ic_stats.is_rx_assoc_norate++;
+-		return;
++		{ if (six) printf("Nfa765Wifi: ASSOC6 parser reject line=%u state=%u bytes=%u\n",__LINE__,ic->ic_state,m->m_len); return; }
+ 	}
++    } else {
++        if (!hecaps || !heop || !cap6 || htcaps || htop || vhtcaps || vhtop ||
++            !(ni->ni_flags&IEEE80211_NODE_MFP)) { if (six) printf("Nfa765Wifi: ASSOC6 parser reject line=%u state=%u bytes=%u\n",__LINE__,ic->ic_state,m->m_len); return; }
++        unsigned caps=LE_READ_2(cap6+3);
++        if (((caps>>9)&3)==2 || ((caps>>6)&3)==3) { if (six) printf("Nfa765Wifi: ASSOC6 parser reject line=%u state=%u bytes=%u\n",__LINE__,ic->ic_state,m->m_len); return; }
++        ni->ni_he_6ghz_capa=caps;
++    }
+ 	ni->ni_capinfo = capinfo;
+ 	ni->ni_associd = associd;
+ 	if (edcaie != NULL || wmmie != NULL) {
+@@ -2803,9 +2903,12 @@
+ 	ieee80211_vht_negotiate(ic, ni);
+ 	if (hecaps)
+ 		ieee80211_setup_hecaps(ni, hecaps + 3, hecaps[1] - 1);
+-	if (heop && !ieee80211_setup_heop(ni, heop + 3, heop[1] - 1, 0))
+-		heop = NULL; /* invalid HEOP */
++    if (heop && !ieee80211_setup_heop(ni,heop+3,heop[1]-1,0)) {
++        if (six) { if (six) printf("Nfa765Wifi: ASSOC6 parser reject line=%u state=%u bytes=%u\n",__LINE__,ic->ic_state,m->m_len); return; }
++        heop=NULL;
++    }
+ 	ieee80211_he_negotiate(ic, ni);
++    if (six && !(ni->ni_flags&IEEE80211_NODE_HE)) { if (six) printf("Nfa765Wifi: ASSOC6 parser reject line=%u state=%u bytes=%u\n",__LINE__,ic->ic_state,m->m_len); return; }
+ 
+ 	/* Hop into 11n/11ac/11ax modes after associating to a HT/VHT/HE AP. */
+ 	if (ni->ni_flags & IEEE80211_NODE_HE)
+@@ -2855,6 +2958,7 @@
+ 	} else if (ic->ic_flags & IEEE80211_F_WEPON)
+ 		ni->ni_flags |= IEEE80211_NODE_TXRXPROT;
+ 
++    if (six) printf("Nfa765Wifi: ASSOC6 parser accepted; requesting RUN aid=%u\n",associd&0x3fff);
+ 	ieee80211_new_state(ic, IEEE80211_S_RUN,
+ 	    IEEE80211_FC0_SUBTYPE_ASSOC_RESP);
+ }
+diff -ruN upstream/openbsd/sys/net80211/ieee80211_node.c openbsd/sys/net80211/ieee80211_node.c
+--- upstream/openbsd/sys/net80211/ieee80211_node.c	2026-11-04 00:49:37
++++ openbsd/sys/net80211/ieee80211_node.c	2026-11-06 19:48:08
+@@ -1101,8 +1101,11 @@
+ 	int fail;
+ 
+ 	fail = 0;
+-	if ((ic->ic_flags & IEEE80211_F_BGSCAN) == 0 &&
+-	    isclr(ic->ic_chan_active, ieee80211_chan2ieee(ic, ni->ni_chan)))
++	/* SAE 6 GHz candidates use the explicit frequency-bound join path.
++	 * Background roaming must not fall into legacy Open authentication. */
++	if (IEEE80211_IS_CHAN_6GHZ(ni->ni_chan) ||
++	    ((ic->ic_flags & IEEE80211_F_BGSCAN) == 0 &&
++	    isclr(ic->ic_chan_active, ieee80211_chan2ieee(ic, ni->ni_chan))))
+ 		fail |= IEEE80211_NODE_ASSOCFAIL_CHAN;
+ 	if (ic->ic_des_chan != IEEE80211_CHAN_ANYC &&
+ 	    ni->ni_chan != ic->ic_des_chan)
+@@ -1187,7 +1190,12 @@
+ 		    fail & IEEE80211_NODE_ASSOCFAIL_BSSID ? '!' : ' ');
+ 		printf(" %3d%c", ieee80211_chan2ieee(ic, ni->ni_chan),
+ 			fail & IEEE80211_NODE_ASSOCFAIL_CHAN ? '!' : ' ');
++#ifdef QWZMAC
++		/* qwz keeps the signal as a signed dBm value in this unsigned byte. */
++		printf(" %+4d", (int)(int8_t)ni->ni_rssi);
++#else
+ 		printf(" %+4d", ni->ni_rssi);
++#endif
+ 		printf(" %2dM%c", (rate & IEEE80211_RATE_VAL) / 2,
+ 		    fail & IEEE80211_NODE_ASSOCFAIL_BASIC_RATE ? '!' : ' ');
+ 		printf(" %4s%c",
+@@ -1735,6 +1743,31 @@
+ void
+ ieee80211_node_cleanup(struct ieee80211com *ic, struct ieee80211_node *ni)
+ {
++#ifdef QWZMAC
++	/*
++	 * QWZMAC: cancel every node timer before draining any callback. Native
++	 * backing outlives timeout_del, even for INIT/nonpending agreements.
++	 * Cleanup covers both node_free and node_copy's destination.
++	 */
++	struct timeout *tos[4 * IEEE80211_NUM_TID + 2];
++	int ntos = 0, tid, i;
++
++	qwzmac_spl_lock();
++	for (tid = 0; tid < IEEE80211_NUM_TID; tid++) {
++		tos[ntos++] = &ni->ni_addba_req_to[tid];
++		tos[ntos++] = &ni->ni_tx_ba[tid].ba_to;
++		tos[ntos++] = &ni->ni_rx_ba[tid].ba_to;
++		tos[ntos++] = &ni->ni_rx_ba[tid].ba_gap_to;
++	}
++#ifndef IEEE80211_STA_ONLY
++	tos[ntos++] = &ni->ni_eapol_to;
++	tos[ntos++] = &ni->ni_sa_query_to;
++#endif
++	for (i = 0; i < ntos; i++)
++		timeout_del(tos[i]);
++	for (i = 0; i < ntos; i++)
++		timeout_destroy(tos[i]);
++#endif
+ 	if (ni->ni_rsnie != NULL) {
+ 		free(ni->ni_rsnie, M_DEVBUF, 2 + ni->ni_rsnie[1]);
+ 		ni->ni_rsnie = NULL;
+@@ -1744,6 +1777,9 @@
+ 	mq_purge(&ni->ni_savedq);
+ #endif
+ 	ieee80211_node_free_unref_cb(ni);
++#ifdef QWZMAC
++	qwzmac_spl_unlock();
++#endif
+ }
+ 
+ void
+@@ -2634,6 +2670,7 @@
+ 	uint8_t sco, ccfs0, ccfs1, ccfs2, supp_chwidth, ext_nss_bw_supp;
+ 	uint8_t local_chwidth, local_ext_nss_bw_supp;
+ 	int have_40mhz, local_supports_160, width, ccf1;
++	ni->ni_vht_raw_valid = 0;
+ 
+ 	if (len != 5)
+ 		return 0;
+@@ -2643,6 +2680,8 @@
+ 	    data[0] != IEEE80211_VHTOP0_CHAN_WIDTH_160 &&
+ 	    data[0] != IEEE80211_VHTOP0_CHAN_WIDTH_8080)
+ 		return 0;
++	memcpy(ni->ni_vht_raw_op, data, sizeof(ni->ni_vht_raw_op));
++	ni->ni_vht_raw_valid = 1;
+ 
+ 	sco = ((ni->ni_htop0 & IEEE80211_HTOP0_SCO_MASK) >>
+ 	    IEEE80211_HTOP0_SCO_SHIFT);
+@@ -2752,6 +2791,8 @@
+ 	uint8_t phycap0;
+ 	const uint8_t *mcs;
+ 	int mcslen;
++	ni->ni_flags &= ~IEEE80211_NODE_HECAP;
++	ni->ni_he_ppe_len = 0;
+ 
+ 	if (len < IEEE80211_HE_CAPS_FIXED_LEN + IEEE80211_HE_MCS_NSS_80_LEN)
+ 		return;
+@@ -2765,6 +2806,21 @@
+ 	if (len < IEEE80211_HE_CAPS_FIXED_LEN + mcslen)
+ 		return;
+ 
++	/* PPE is variable-length and follows all bandwidth MCS maps. Validate
++	 * before publishing HECAP; firmware association consumes this data. */
++	unsigned ppe_len = 0;
++	const uint8_t *ppe = data + IEEE80211_HE_CAPS_FIXED_LEN + mcslen;
++	if (data[IEEE80211_HE_MAC_CAPS_LEN + 6] & 0x80) {
++		unsigned available = len - IEEE80211_HE_CAPS_FIXED_LEN - mcslen;
++		if (!available) return;
++		unsigned ru = __builtin_popcount((ppe[0] >> 3) & 15);
++		ppe_len = (7 + 6 * ((ppe[0] & 7) + 1) * ru + 7) / 8;
++		if (!ru || ppe_len > available || ppe_len > sizeof(ni->ni_he_ppe)) return;
++	}
++	memset(ni->ni_he_ppe, 0, sizeof(ni->ni_he_ppe));
++	memcpy(ni->ni_he_ppe, ppe, ppe_len);
++	ni->ni_he_ppe_len = ppe_len;
++
+ 	memcpy(ni->ni_he_mac_cap, data, IEEE80211_HE_MAC_CAPS_LEN);
+ 	memcpy(ni->ni_he_phy_cap, data + IEEE80211_HE_MAC_CAPS_LEN,
+ 	    IEEE80211_HE_PHY_CAPS_LEN);
+@@ -2805,6 +2861,29 @@
+ 	if (len < IEEE80211_HEOP_FIXED_LEN)
+ 		return 0;
+ 
++    /* HE operation has optional VHT, co-hosted BSSID and 6GHz payloads.
++     * Validate all advertised bytes before changing the cached operation. */
++    unsigned required = IEEE80211_HEOP_FIXED_LEN;
++    if (data[1] & 0x40) required += 3;
++    if (data[1] & 0x80) required += 1;
++    if (data[2] & 0x02) required += 5;
++    if (len < required) return 0;
++    if ((data[1] & 0x40) && (ni->ni_flags & IEEE80211_NODE_VHTCAP)) {
++        uint8_t op[5] = {data[6], data[7], data[8],
++            ni->ni_vht_basic_mcs & 0xff, ni->ni_vht_basic_mcs >> 8};
++        if (!ieee80211_setup_vhtop(ni, op, sizeof(op), 0)) return 0;
++    }
++
++    if (data[2]&2) {
++        unsigned off=6;
++        if (data[1]&0x40) off+=3;
++        if (data[1]&0x80) off+=1;
++        if (ni->ni_chan && IEEE80211_IS_CHAN_6GHZ(ni->ni_chan) &&
++            (ni->ni_chan->ic_freq==5935 ? 2 : (ni->ni_chan->ic_freq-5950)/5)!=data[off])
++            return 0;
++        memcpy(ni->ni_he_6ghz_op,data+off,5);
++        ni->ni_he_6ghz_op_valid=1;
++    } else if (ni->ni_chan && IEEE80211_IS_CHAN_6GHZ(ni->ni_chan)) return 0;
+ 	memcpy(ni->ni_he_oper_params, data, IEEE80211_HEOP_PARAMS_LEN);
+ 
+ 	/*
+@@ -2817,6 +2896,30 @@
+ 	return 1;
+ }
+ 
++/* Copy validated beacon operations to the active BSS. Return whether its
++ * operating width/centers changed, so drivers can reconfigure off the RX path. */
++int
++ieee80211_sync_phyop(struct ieee80211_node *bss,
++    const struct ieee80211_node *ni, int vhtop, int heop)
++{
++    int changed = 0;
++    if ((vhtop || (heop && (ni->ni_he_oper_params[1] & 0x40))) &&
++        ni->ni_vht_raw_valid &&
++        (bss->ni_flags & (IEEE80211_NODE_VHT | IEEE80211_NODE_HE))) {
++        changed = !bss->ni_vht_raw_valid ||
++            memcmp(bss->ni_vht_raw_op, ni->ni_vht_raw_op, 3) != 0;
++        memcpy(bss->ni_vht_raw_op, ni->ni_vht_raw_op, 3);
++        bss->ni_vht_raw_valid = 1;
++        bss->ni_vht_chan_width = ni->ni_vht_chan_width;
++        bss->ni_vht_chan_center_freq_idx0 = ni->ni_vht_chan_center_freq_idx0;
++        bss->ni_vht_chan_center_freq_idx1 = ni->ni_vht_chan_center_freq_idx1;
++    }
++    if (heop)
++        memcpy(bss->ni_he_oper_params, ni->ni_he_oper_params,
++            sizeof(ni->ni_he_oper_params));
++    return changed;
++}
++
+ #ifndef IEEE80211_STA_ONLY
+ /* 
+  * Handle nodes switching from 11ac into legacy modes.
+@@ -2829,6 +2932,8 @@
+ 	ni->ni_vht_rx_max_lgi_mbit_s = 0;
+ 	ni->ni_vht_txmcs = 0;
+ 	ni->ni_vht_tx_max_lgi_mbit_s = 0;
++	memset(ni->ni_vht_raw_op, 0, sizeof(ni->ni_vht_raw_op));
++	ni->ni_vht_raw_valid = 0;
+ 
+ 	ni->ni_flags &= ~(IEEE80211_NODE_VHT | IEEE80211_NODE_VHT_SGI80 |
+ 	    IEEE80211_NODE_VHT_SGI160 | IEEE80211_NODE_VHTCAP);
+@@ -2854,6 +2959,8 @@
+ 	memset(ni->ni_he_oper_params, 0, sizeof(ni->ni_he_oper_params));
+ 	ni->ni_he_basic_mcs = 0;
+ 	ni->ni_he_ss = 0;
++	memset(ni->ni_he_ppe, 0, sizeof(ni->ni_he_ppe));
++	ni->ni_he_ppe_len = 0;
+ 
+ 	ni->ni_flags &= ~(IEEE80211_NODE_HE | IEEE80211_NODE_HECAP);
+ 
+diff -ruN upstream/openbsd/sys/net80211/ieee80211_node.h openbsd/sys/net80211/ieee80211_node.h
+--- upstream/openbsd/sys/net80211/ieee80211_node.h	2026-11-04 00:49:37
++++ openbsd/sys/net80211/ieee80211_node.h	2026-11-06 19:19:14
+@@ -193,11 +193,15 @@
+ 	u_int32_t		rxi_tstamp;
+ 	int			rxi_rssi;
+ 	uint8_t			rxi_chan;
++    uint16_t rxi_freq; /* actual hardware frequency, required for 6 GHz */
+ };
+ #define IEEE80211_RXI_HWDEC		0x00000001
+ #define IEEE80211_RXI_AMPDU_DONE	0x00000002
+ #define IEEE80211_RXI_HWDEC_SAME_PN	0x00000004
+ #define IEEE80211_RXI_SAME_SEQ		0x00000008
++/* Data accepted by a hardware duplicate/reorder engine (ath11k DUP_VALIDATED).
++ * Independent of decryption/PN validation; never set for raw/error delivery. */
++#define IEEE80211_RXI_HW_DUP_VALIDATED	0x00000010
+ 
+ /* Block Acknowledgement Record */
+ struct ieee80211_tx_ba {
+@@ -265,6 +269,10 @@
+  * state.  This is done by overriding the ic_node_* methods in
+  * the ieee80211com structure.
+  */
++#ifdef QWZMAC
++#include <qwzmac/scan_observation.h>
++#endif
++
+ struct ieee80211_node {
+ 	RBT_ENTRY(ieee80211_node)	ni_node;
+ 
+@@ -275,6 +283,10 @@
+ 
+ 	/* hardware */
+ 	u_int32_t		ni_rstamp;	/* recv timestamp */
++#ifdef QWZMAC
++	/* QWZMAC: only real beacon/probe RX tags this node for native scans. */
++	struct qwzmac_scan_observation ni_qwzmac_scan_seen;
++#endif
+ 	u_int8_t		ni_rssi;	/* recv ssi */
+ 
+ 	/* header */
+@@ -370,11 +382,16 @@
+ 	uint8_t			ni_vht_chan_width;
+ 	uint8_t			ni_vht_chan_center_freq_idx0;
+ 	uint8_t			ni_vht_chan_center_freq_idx1;
++	/* Preserve the AP's revised 160 MHz signaling before normalization. */
++	uint8_t                 ni_vht_raw_op[3];
++	uint8_t                 ni_vht_raw_valid;
+ 	uint16_t		ni_vht_basic_mcs;
+ 
+ 	/* HE capabilities */
+ 	uint8_t			ni_he_mac_cap[IEEE80211_HE_MAC_CAPS_LEN];
+ 	uint8_t			ni_he_phy_cap[IEEE80211_HE_PHY_CAPS_LEN];
++	uint8_t                 ni_he_ppe[25];
++	uint8_t                 ni_he_ppe_len;
+ 	uint16_t		ni_he_rxmcs_80;
+ 	uint16_t		ni_he_txmcs_80;
+ 	uint16_t		ni_he_rxmcs_160;
+@@ -385,6 +402,8 @@
+ 	/* HE operation */
+ 	uint8_t			ni_he_oper_params[IEEE80211_HEOP_PARAMS_LEN];
+ 	uint16_t		ni_he_basic_mcs;
++    uint16_t ni_he_6ghz_capa;
++    uint8_t ni_he_6ghz_op[5], ni_he_6ghz_op_valid;
+ 
+ 	/* Timeout handlers which trigger Tx Block Ack negotiation. */
+ 	struct timeout		ni_addba_req_to[IEEE80211_NUM_TID];
+@@ -692,6 +711,7 @@
+ void ieee80211_clear_hecaps(struct ieee80211_node *);
+ int ieee80211_setup_heop(struct ieee80211_node *, const uint8_t *,
+     uint8_t, int);
++int ieee80211_sync_phyop(struct ieee80211_node *, const struct ieee80211_node *, int, int);
+ int ieee80211_setup_rates(struct ieee80211com *,
+ 	    struct ieee80211_node *, const u_int8_t *, const u_int8_t *, int);
+ enum ieee80211_phymode ieee80211_node_abg_mode(struct ieee80211com *,
+diff -ruN upstream/openbsd/sys/net80211/ieee80211_output.c openbsd/sys/net80211/ieee80211_output.c
+--- upstream/openbsd/sys/net80211/ieee80211_output.c	2026-11-04 00:49:39
++++ openbsd/sys/net80211/ieee80211_output.c	2026-11-07 07:45:04
+@@ -1140,6 +1140,11 @@
+ 		*frm++ = 6;
+ 		count++;
+ 	}
++	if (!wpa && (ni->ni_rsnakms & IEEE80211_AKM_SAE)) {
++		memcpy(frm, oui, 3); frm += 3;
++		*frm++ = 8;
++		count++;
++	}
+ 	/* write AKM Suite List Count field */
+ 	LE_WRITE_2(pcount, count);
+ 
+@@ -1535,6 +1540,7 @@
+ ieee80211_get_auth(struct ieee80211com *ic, struct ieee80211_node *ni,
+     u_int16_t status, u_int16_t seq)
+ {
++    if (ni->ni_rsnakms==IEEE80211_AKM_SAE) return NULL;
+ 	struct mbuf *m;
+ 	u_int8_t *frm;
+ 
+@@ -1587,6 +1593,33 @@
+  * [tlv] VHT Capabilities (802.11ac)
+  * [tlv] HE Capabilities (802.11ax)
+  */
++/* HE20-only candidate: do not advertise receive widths that the selected
++ * VDEV cannot receive. Trim MCS maps together with their width bits. */
++static uint8_t *
++ieee80211_add_hecaps20_6(uint8_t *frm, struct ieee80211com *ic)
++{
++    *frm++=IEEE80211_ELEMID_EXTENSION;*frm++=1+IEEE80211_HE_CAPS_FIXED_LEN+4;
++    *frm++=IEEE80211_ELEMID_EXT_HECAPS;
++    memcpy(frm,ic->ic_he_mac_cap,IEEE80211_HE_MAC_CAPS_LEN);frm+=IEEE80211_HE_MAC_CAPS_LEN;
++    memcpy(frm,ic->ic_he_phy_cap,IEEE80211_HE_PHY_CAPS_LEN);
++    frm[0]&=~0x3e; /* no 2 GHz width/RU, HE40/80, HE160 or HE80+80 */
++    frm[6]&=~0x80; /* no unencoded PPE thresholds */
++    frm+=IEEE80211_HE_PHY_CAPS_LEN;
++    LE_WRITE_2(frm,ic->ic_he_rxmcs_80);frm+=2;
++    LE_WRITE_2(frm,ic->ic_he_txmcs_80);frm+=2;
++    return frm;
++}
++
++u_int8_t *
++ieee80211_add_sae_rsnxe(u_int8_t *frm, const struct ieee80211_node *ni)
++{
++    if (ni->ni_rsnakms==IEEE80211_AKM_SAE && ni->ni_chan &&
++        ni->ni_chan!=IEEE80211_CHAN_ANYC && IEEE80211_IS_CHAN_6GHZ(ni->ni_chan)) {
++        *frm++=244; *frm++=1; *frm++=0x20; /* SAE H2E, 1-byte capability */
++    }
++    return frm;
++}
++
+ struct mbuf *
+ ieee80211_get_assoc_req(struct ieee80211com *ic, struct ieee80211_node *ni,
+     int type)
+@@ -1596,6 +1629,7 @@
+ 	u_int8_t *frm;
+ 	u_int16_t capinfo;
+ 	int addvht = 0, addwme;
++    int six=ni->ni_chan && IEEE80211_IS_CHAN_6GHZ(ni->ni_chan);
+ 	u_int hecapslen = 0;
+ 
+ 	if ((ic->ic_flags & IEEE80211_F_VHTON) && ni->ni_chan != NULL &&
+@@ -1633,13 +1667,13 @@
+ 	    ((ic->ic_flags & IEEE80211_F_HTON) ? 28 : 0) +
+ 	    (addwme ? 9 : 0) +
+ 	    (addvht ? 14 : 0) +
+-	    hecapslen);
++	    (six ? 24 : hecapslen) + (six ? 8 : 0));
+ 	if (m == NULL)
+ 		return NULL;
+ 
+ 	frm = mtod(m, u_int8_t *);
+ 	capinfo = IEEE80211_CAPINFO_ESS;
+-	if (ic->ic_flags & IEEE80211_F_WEPON)
++	if ((ic->ic_flags & IEEE80211_F_WEPON) || (six && (ic->ic_flags&IEEE80211_F_RSNON)))
+ 		capinfo |= IEEE80211_CAPINFO_PRIVACY;
+ 	if ((ic->ic_flags & IEEE80211_F_SHPREAMBLE) &&
+ 	    IEEE80211_IS_CHAN_2GHZ(ni->ni_chan))
+@@ -1653,9 +1687,11 @@
+ 		frm += IEEE80211_ADDR_LEN;
+ 	}
+ 	frm = ieee80211_add_ssid(frm, ni->ni_essid, ni->ni_esslen);
+-	frm = ieee80211_add_rates(frm, rs);
+-	if (rs->rs_nrates > IEEE80211_RATE_SIZE)
+-		frm = ieee80211_add_xrates(frm, rs);
++    /* Linux mac80211 includes Supported Rates on 6 GHz too. HE-only
++     * excludes HT/VHT capability IEs, not the OFDM rate set used by the
++     * association exchange. qwx_6_join_start supplies the 11a OFDM set. */
++    frm=ieee80211_add_rates(frm,rs);
++    if (rs->rs_nrates>IEEE80211_RATE_SIZE) frm=ieee80211_add_xrates(frm,rs);
+ 	if ((ic->ic_flags & IEEE80211_F_RSNON) &&
+ 	    (ni->ni_rsnprotos & IEEE80211_PROTO_RSN))
+ 		frm = ieee80211_add_rsn(frm, ic, ni);
+@@ -1664,14 +1700,20 @@
+ 	if ((ic->ic_flags & IEEE80211_F_RSNON) &&
+ 	    (ni->ni_rsnprotos & IEEE80211_PROTO_WPA))
+ 		frm = ieee80211_add_wpa(frm, ic, ni);
+-	if (ic->ic_flags & IEEE80211_F_HTON)
++	if (!six && (ic->ic_flags & IEEE80211_F_HTON))
+ 		frm = ieee80211_add_htcaps(frm, ic);
+ 	if (addwme)
+ 		frm = ieee80211_add_wme_info(frm, ic);
+ 	if (addvht)
+ 		frm = ieee80211_add_vhtcaps(frm, ic);
+-	if (hecapslen)
+-		frm = ieee80211_add_hecaps(frm, ic);
++    if (hecapslen) {
++        frm=six ? ieee80211_add_hecaps20_6(frm,ic) : ieee80211_add_hecaps(frm,ic);
++    }
++    if (six) {
++        *frm++=255;*frm++=3;*frm++=59;
++        LE_WRITE_2(frm,ic->ic_he_6ghz_capa);frm+=2;
++        frm=ieee80211_add_sae_rsnxe(frm,ni);
++    }
+ 
+ 	m->m_pkthdr.len = m->m_len = frm - mtod(m, u_int8_t *);
+ 
+diff -ruN upstream/openbsd/sys/net80211/ieee80211_pae_input.c openbsd/sys/net80211/ieee80211_pae_input.c
+--- upstream/openbsd/sys/net80211/ieee80211_pae_input.c	2026-11-04 00:49:38
++++ openbsd/sys/net80211/ieee80211_pae_input.c	2026-11-07 07:45:04
+@@ -123,13 +123,17 @@
+ 		goto done;
+ 
+ 	info = BE_READ_2(key->info);
++    if (ni->ni_rsnakms==IEEE80211_AKM_SAE)
++        printf("Nfa765Wifi: EAPOL SAE RX info=0x%x payload=%u bytes=%u supp_state=%u\n",info,paylen,totlen,ni->ni_rsn_supp_state);
+ 
+-	/* discard EAPOL-Key frames with an unknown descriptor version */
++	/* SAE uses AKM-defined version 0; legacy AKMs retain versions 1..3. */
+ 	desc = info & EAPOL_KEY_VERSION_MASK;
+-	if (desc < EAPOL_KEY_DESC_V1 || desc > EAPOL_KEY_DESC_V3)
++	if (ni->ni_rsnakms == IEEE80211_AKM_SAE) {
++		if (desc != 0 || key->desc != EAPOL_KEY_DESC_IEEE80211)
++			goto done;
++	} else if (desc < EAPOL_KEY_DESC_V1 || desc > EAPOL_KEY_DESC_V3) {
+ 		goto done;
+-
+-	if (ieee80211_is_sha256_akm(ni->ni_rsnakms)) {
++	} else if (ieee80211_is_sha256_akm(ni->ni_rsnakms)) {
+ 		if (desc != EAPOL_KEY_DESC_V3)
+ 			goto done;
+ 	} else if (ni->ni_rsncipher == IEEE80211_CIPHER_CCMP ||
+@@ -178,6 +182,8 @@
+ #endif
+ 	}
+  done:
++    if (ni->ni_rsnakms==IEEE80211_AKM_SAE)
++        printf("Nfa765Wifi: EAPOL SAE RX finished supp_state=%u port_valid=%u\n",ni->ni_rsn_supp_state,ni->ni_port_valid);
+ 	m_freem(m);
+ }
+ 
+@@ -189,6 +195,8 @@
+     struct ieee80211_eapol_key *key, struct ieee80211_node *ni)
+ {
+ 	struct ieee80211_ptk tptk;
++    if (ni->ni_rsnakms==IEEE80211_AKM_SAE)
++        printf("Nfa765Wifi: EAPOL SAE %s entered supp_state=%u\n",__func__,ni->ni_rsn_supp_state);
+ 	struct ieee80211_pmk *pmk;
+ 	const u_int8_t *frm, *efrm;
+ 	const u_int8_t *pmkid;
+@@ -196,7 +204,7 @@
+ #ifndef IEEE80211_STA_ONLY
+ 	if (ic->ic_opmode != IEEE80211_M_STA &&
+ 	    ic->ic_opmode != IEEE80211_M_IBSS)
+-		return;
++		{ if (ni->ni_rsnakms==IEEE80211_AKM_SAE) printf("Nfa765Wifi: EAPOL SAE reject function=%s line=%u supp_state=%u\n",__func__,__LINE__,ni->ni_rsn_supp_state); return; }
+ #endif
+ 	/* 
+ 	 * Message 1 is always expected while RSN is active since some
+@@ -204,13 +212,13 @@
+ 	 */
+ 	if (ni->ni_rsn_supp_state == RSNA_SUPP_INITIALIZE) {
+ 		DPRINTF(("unexpected in state: %d\n", ni->ni_rsn_supp_state));
+-		return;
++		{ if (ni->ni_rsnakms==IEEE80211_AKM_SAE) printf("Nfa765Wifi: EAPOL SAE reject function=%s line=%u supp_state=%u\n",__func__,__LINE__,ni->ni_rsn_supp_state); return; }
+ 	}
+ 	/* enforce monotonicity of key request replay counter */
+ 	if (ni->ni_replaycnt_ok &&
+ 	    BE_READ_8(key->replaycnt) <= ni->ni_replaycnt) {
+ 		ic->ic_stats.is_rx_eapol_replay++;
+-		return;
++		{ if (ni->ni_rsnakms==IEEE80211_AKM_SAE) printf("Nfa765Wifi: EAPOL SAE reject function=%s line=%u supp_state=%u\n",__func__,__LINE__,ni->ni_rsn_supp_state); return; }
+ 	}
+ 
+ 	/* parse key data field (may contain an encapsulated PMKID) */
+@@ -238,16 +246,17 @@
+ 	}
+ 	/* check that the PMKID KDE is valid (if present) */
+ 	if (pmkid != NULL && pmkid[1] != 4 + 16)
+-		return;
++		{ if (ni->ni_rsnakms==IEEE80211_AKM_SAE) printf("Nfa765Wifi: EAPOL SAE reject function=%s line=%u supp_state=%u\n",__func__,__LINE__,ni->ni_rsn_supp_state); return; }
+ 
+-	if (ieee80211_is_8021x_akm(ni->ni_rsnakms)) {
+-		/* retrieve the PMK for this (AP,PMKID) */
++	if (ieee80211_is_8021x_akm(ni->ni_rsnakms) ||
++	    ni->ni_rsnakms == IEEE80211_AKM_SAE) {
++		/* retrieve the PMK for this (AP,PMKID); SAE never uses ic_psk */
+ 		pmk = ieee80211_pmksa_find(ic, ni,
+ 		    (pmkid != NULL) ? &pmkid[6] : NULL);
+ 		if (pmk == NULL) {
+ 			DPRINTF(("no PMK available for %s\n",
+ 			    ether_sprintf(ni->ni_macaddr)));
+-			return;
++			{ if (ni->ni_rsnakms==IEEE80211_AKM_SAE) printf("Nfa765Wifi: EAPOL SAE reject function=%s line=%u supp_state=%u\n",__func__,__LINE__,ni->ni_rsn_supp_state); return; }
+ 		}
+ 		memcpy(ni->ni_pmk, pmk->pmk_key, IEEE80211_PMK_LEN);
+ 	} else	/* use pre-shared key */
+@@ -273,7 +282,9 @@
+ 		    ether_sprintf(ni->ni_macaddr));
+ 
+ 	/* send message 2 to authenticator using TPTK */
+-	(void)ieee80211_send_4way_msg2(ic, ni, key->replaycnt, &tptk);
++    int error=ieee80211_send_4way_msg2(ic, ni, key->replaycnt, &tptk);
++    if (ni->ni_rsnakms==IEEE80211_AKM_SAE)
++        printf("Nfa765Wifi: EAPOL SAE M2 submission errno=%d\n",error);
+ }
+ 
+ #ifndef IEEE80211_STA_ONLY
+@@ -306,7 +317,7 @@
+ 	    ni->ni_macaddr, ni->ni_nonce, key->nonce, &tptk);
+ 
+ 	/* check Key MIC field using KCK */
+-	if (ieee80211_eapol_key_check_mic(key, tptk.kck) != 0) {
++	if (ieee80211_eapol_key_check_mic(key, tptk.kck, ni->ni_rsnakms) != 0) {
+ 		DPRINTF(("key MIC failed\n"));
+ 		ic->ic_stats.is_rx_eapol_badmic++;
+ 		return;	/* will timeout.. */
+@@ -363,6 +374,8 @@
+     struct ieee80211_eapol_key *key, struct ieee80211_node *ni)
+ {
+ 	struct ieee80211_ptk tptk;
++    if (ni->ni_rsnakms==IEEE80211_AKM_SAE)
++        printf("Nfa765Wifi: EAPOL SAE %s entered supp_state=%u\n",__func__,ni->ni_rsn_supp_state);
+ 	struct ieee80211_key *k;
+ 	const u_int8_t *frm, *efrm;
+ 	const u_int8_t *rsnie1, *rsnie2, *gtk, *igtk;
+@@ -372,30 +385,30 @@
+ #ifndef IEEE80211_STA_ONLY
+ 	if (ic->ic_opmode != IEEE80211_M_STA &&
+ 	    ic->ic_opmode != IEEE80211_M_IBSS)
+-		return;
++		{ if (ni->ni_rsnakms==IEEE80211_AKM_SAE) printf("Nfa765Wifi: EAPOL SAE reject function=%s line=%u supp_state=%u\n",__func__,__LINE__,ni->ni_rsn_supp_state); return; }
+ #endif
+ 	/* discard if we're not expecting this message */
+ 	if (ni->ni_rsn_supp_state != RSNA_SUPP_PTKNEGOTIATING &&
+ 	    ni->ni_rsn_supp_state != RSNA_SUPP_PTKDONE) {
+ 		DPRINTF(("unexpected in state: %d\n", ni->ni_rsn_supp_state));
+-		return;
++		{ if (ni->ni_rsnakms==IEEE80211_AKM_SAE) printf("Nfa765Wifi: EAPOL SAE reject function=%s line=%u supp_state=%u\n",__func__,__LINE__,ni->ni_rsn_supp_state); return; }
+ 	}
+ 	/* enforce monotonicity of key request replay counter */
+ 	if (ni->ni_replaycnt_ok &&
+ 	    BE_READ_8(key->replaycnt) <= ni->ni_replaycnt) {
+ 		ic->ic_stats.is_rx_eapol_replay++;
+-		return;
++		{ if (ni->ni_rsnakms==IEEE80211_AKM_SAE) printf("Nfa765Wifi: EAPOL SAE reject function=%s line=%u supp_state=%u\n",__func__,__LINE__,ni->ni_rsn_supp_state); return; }
+ 	}
+ 	/* make sure that a PMK has been selected */
+ 	if (!(ni->ni_flags & IEEE80211_NODE_PMK)) {
+ 		DPRINTF(("no PMK found for %s\n",
+ 		    ether_sprintf(ni->ni_macaddr)));
+-		return;
++		{ if (ni->ni_rsnakms==IEEE80211_AKM_SAE) printf("Nfa765Wifi: EAPOL SAE reject function=%s line=%u supp_state=%u\n",__func__,__LINE__,ni->ni_rsn_supp_state); return; }
+ 	}
+ 	/* check that ANonce matches that of Message 1 */
+ 	if (memcmp(key->nonce, ni->ni_nonce, EAPOL_KEY_NONCE_LEN) != 0) {
+ 		DPRINTF(("ANonce does not match msg 1/4\n"));
+-		return;
++		{ if (ni->ni_rsnakms==IEEE80211_AKM_SAE) printf("Nfa765Wifi: EAPOL SAE reject function=%s line=%u supp_state=%u\n",__func__,__LINE__,ni->ni_rsn_supp_state); return; }
+ 	}
+ 	/* TPTK = CalcPTK(PMK, ANonce, SNonce) */
+ 	ieee80211_derive_ptk(ni->ni_rsnakms, ni->ni_pmk, ni->ni_macaddr,
+@@ -404,19 +417,19 @@
+ 	info = BE_READ_2(key->info);
+ 
+ 	/* check Key MIC field using KCK */
+-	if (ieee80211_eapol_key_check_mic(key, tptk.kck) != 0) {
++	if (ieee80211_eapol_key_check_mic(key, tptk.kck, ni->ni_rsnakms) != 0) {
+ 		DPRINTF(("key MIC failed\n"));
+ 		ic->ic_stats.is_rx_eapol_badmic++;
+-		return;
++		{ if (ni->ni_rsnakms==IEEE80211_AKM_SAE) printf("Nfa765Wifi: EAPOL SAE reject function=%s line=%u supp_state=%u\n",__func__,__LINE__,ni->ni_rsn_supp_state); return; }
+ 	}
+ 	/* install TPTK as PTK now that MIC is verified */
+ 	memcpy(&ni->ni_ptk, &tptk, sizeof(tptk));
+ 
+ 	/* if encrypted, decrypt Key Data field using KEK */
+ 	if ((info & EAPOL_KEY_ENCRYPTED) &&
+-	    ieee80211_eapol_key_decrypt(key, ni->ni_ptk.kek) != 0) {
++	    ieee80211_eapol_key_decrypt(key, ni->ni_ptk.kek, ni->ni_rsnakms) != 0) {
+ 		DPRINTF(("decryption failed\n"));
+-		return;
++		{ if (ni->ni_rsnakms==IEEE80211_AKM_SAE) printf("Nfa765Wifi: EAPOL SAE reject function=%s line=%u supp_state=%u\n",__func__,__LINE__,ni->ni_rsn_supp_state); return; }
+ 	}
+ 
+ 	/* parse key data field */
+@@ -472,23 +485,23 @@
+ 	/* first WPA/RSN IE is mandatory */
+ 	if (rsnie1 == NULL) {
+ 		DPRINTF(("missing RSN IE\n"));
+-		return;
++		{ if (ni->ni_rsnakms==IEEE80211_AKM_SAE) printf("Nfa765Wifi: EAPOL SAE reject function=%s line=%u supp_state=%u\n",__func__,__LINE__,ni->ni_rsn_supp_state); return; }
+ 	}
+ 	/* key data must be encrypted if GTK is included */
+ 	if (gtk != NULL && !(info & EAPOL_KEY_ENCRYPTED)) {
+ 		DPRINTF(("GTK not encrypted\n"));
+-		return;
++		{ if (ni->ni_rsnakms==IEEE80211_AKM_SAE) printf("Nfa765Wifi: EAPOL SAE reject function=%s line=%u supp_state=%u\n",__func__,__LINE__,ni->ni_rsn_supp_state); return; }
+ 	}
+ 	/* GTK KDE must be included if IGTK KDE is present */
+ 	if (igtk != NULL && gtk == NULL) {
+ 		DPRINTF(("IGTK KDE found but GTK KDE missing\n"));
+-		return;
++		{ if (ni->ni_rsnakms==IEEE80211_AKM_SAE) printf("Nfa765Wifi: EAPOL SAE reject function=%s line=%u supp_state=%u\n",__func__,__LINE__,ni->ni_rsn_supp_state); return; }
+ 	}
+ 	/* check that the Install bit is set if using pairwise keys */
+ 	if (ni->ni_rsncipher != IEEE80211_CIPHER_USEGROUP &&
+ 	    !(info & EAPOL_KEY_INSTALL)) {
+ 		DPRINTF(("pairwise cipher but !Install\n"));
+-		return;
++		{ if (ni->ni_rsnakms==IEEE80211_AKM_SAE) printf("Nfa765Wifi: EAPOL SAE reject function=%s line=%u supp_state=%u\n",__func__,__LINE__,ni->ni_rsn_supp_state); return; }
+ 	}
+ 
+ 	/*
+@@ -533,7 +546,7 @@
+ 
+ 	/* send message 4 to authenticator */
+ 	if (ieee80211_send_4way_msg4(ic, ni) != 0)
+-		return;	/* ..authenticator will retry */
++		{ if (ni->ni_rsnakms==IEEE80211_AKM_SAE) printf("Nfa765Wifi: EAPOL SAE reject function=%s line=%u supp_state=%u\n",__func__,__LINE__,ni->ni_rsn_supp_state); return; }	/* ..authenticator will retry */
+ 
+ 	/* 
+ 	 * Only install a new pairwise key if we are still expecting a new key,
+@@ -681,6 +694,8 @@
+ 		}
+ 	}
+  deauth:
++    if (ni->ni_rsnakms==IEEE80211_AKM_SAE)
++        printf("Nfa765Wifi: EAPOL SAE M3 result reason=%u port_valid=%u deferred=%u\n",reason,ni->ni_port_valid,deferlink);
+ 	if (reason != 0) {
+ 		IEEE80211_SEND_MGMT(ic, ni, IEEE80211_FC0_SUBTYPE_DEAUTH,
+ 		    reason);
+@@ -709,7 +724,7 @@
+ 	/* NB: replay counter has already been verified by caller */
+ 
+ 	/* check Key MIC field using KCK */
+-	if (ieee80211_eapol_key_check_mic(key, ni->ni_ptk.kck) != 0) {
++	if (ieee80211_eapol_key_check_mic(key, ni->ni_ptk.kck, ni->ni_rsnakms) != 0) {
+ 		DPRINTF(("key MIC failed\n"));
+ 		ic->ic_stats.is_rx_eapol_badmic++;
+ 		return;	/* will timeout.. */
+@@ -837,7 +852,7 @@
+ 		return;
+ 	}
+ 	/* check Key MIC field using KCK */
+-	if (ieee80211_eapol_key_check_mic(key, ni->ni_ptk.kck) != 0) {
++	if (ieee80211_eapol_key_check_mic(key, ni->ni_ptk.kck, ni->ni_rsnakms) != 0) {
+ 		DPRINTF(("key MIC failed\n"));
+ 		ic->ic_stats.is_rx_eapol_badmic++;
+ 		return;
+@@ -846,7 +861,7 @@
+ 
+ 	/* check that encrypted and decrypt Key Data field using KEK */
+ 	if (!(info & EAPOL_KEY_ENCRYPTED) ||
+-	    ieee80211_eapol_key_decrypt(key, ni->ni_ptk.kek) != 0) {
++	    ieee80211_eapol_key_decrypt(key, ni->ni_ptk.kek, ni->ni_rsnakms) != 0) {
+ 		DPRINTF(("decryption failed\n"));
+ 		return;
+ 	}
+@@ -1008,7 +1023,7 @@
+ 		return;
+ 	}
+ 	/* check Key MIC field using KCK */
+-	if (ieee80211_eapol_key_check_mic(key, ni->ni_ptk.kck) != 0) {
++	if (ieee80211_eapol_key_check_mic(key, ni->ni_ptk.kck, ni->ni_rsnakms) != 0) {
+ 		DPRINTF(("key MIC failed\n"));
+ 		ic->ic_stats.is_rx_eapol_badmic++;
+ 		return;
+@@ -1017,7 +1032,7 @@
+ 	 * EAPOL-Key data field is encrypted even though WPA doesn't set
+ 	 * the ENCRYPTED bit in the info field.
+ 	 */
+-	if (ieee80211_eapol_key_decrypt(key, ni->ni_ptk.kek) != 0) {
++	if (ieee80211_eapol_key_decrypt(key, ni->ni_ptk.kek, ni->ni_rsnakms) != 0) {
+ 		DPRINTF(("decryption failed\n"));
+ 		return;
+ 	}
+@@ -1108,7 +1123,7 @@
+ 		return;
+ 	}
+ 	/* check Key MIC field using KCK */
+-	if (ieee80211_eapol_key_check_mic(key, ni->ni_ptk.kck) != 0) {
++	if (ieee80211_eapol_key_check_mic(key, ni->ni_ptk.kck, ni->ni_rsnakms) != 0) {
+ 		DPRINTF(("key MIC failed\n"));
+ 		ic->ic_stats.is_rx_eapol_badmic++;
+ 		return;
+@@ -1165,7 +1180,7 @@
+ 	info = BE_READ_2(key->info);
+ 
+ 	if (!(info & EAPOL_KEY_KEYMIC) ||
+-	    ieee80211_eapol_key_check_mic(key, ni->ni_ptk.kck) != 0) {
++	    ieee80211_eapol_key_check_mic(key, ni->ni_ptk.kck, ni->ni_rsnakms) != 0) {
+ 		DPRINTF(("key request MIC failed\n"));
+ 		ic->ic_stats.is_rx_eapol_badmic++;
+ 		return;
+diff -ruN upstream/openbsd/sys/net80211/ieee80211_pae_output.c openbsd/sys/net80211/ieee80211_pae_output.c
+--- upstream/openbsd/sys/net80211/ieee80211_pae_output.c	2026-11-04 00:49:38
++++ openbsd/sys/net80211/ieee80211_pae_output.c	2026-11-07 07:45:04
+@@ -84,8 +84,12 @@
+ 	    EAPOL_KEY_DESC_IEEE80211 : EAPOL_KEY_DESC_WPA;
+ 
+ 	info = BE_READ_2(key->info);
+-	/* use V3 descriptor if KDF is SHA256-based */
+-	if (ieee80211_is_sha256_akm(ni->ni_rsnakms))
++	info &= ~EAPOL_KEY_VERSION_MASK;
++	/* SAE: version 0, AES-CMAC. It is not the SHA256-PSK version 3. */
++	if (ni->ni_rsnakms == IEEE80211_AKM_SAE)
++		info |= 0;
++	/* use V3 descriptor for the SHA256 WPA2 AKMs */
++	else if (ieee80211_is_sha256_akm(ni->ni_rsnakms))
+ 		info |= EAPOL_KEY_DESC_V3;
+ 	/* use V2 descriptor if pairwise or group cipher is CCMP */
+ 	else if (ni->ni_rsncipher == IEEE80211_CIPHER_CCMP ||
+@@ -115,8 +119,11 @@
+ 		}
+ 	}
+ #endif
+-	if (info & EAPOL_KEY_KEYMIC)
+-		ieee80211_eapol_key_mic(key, ptk->kck);
++	if ((info & EAPOL_KEY_KEYMIC) &&
++	    ieee80211_eapol_key_mic(key, ptk->kck, ni->ni_rsnakms) != 0) {
++		m_freem(m);
++		return EINVAL;
++	}
+ 
+ #ifndef IEEE80211_STA_ONLY
+ 	/* start a 100ms timeout if an answer is expected from supplicant */
+@@ -124,7 +131,10 @@
+ 		timeout_add_msec(&ni->ni_eapol_to, 100);
+ #endif
+ 
++    int sae=ni->ni_rsnakms==IEEE80211_AKM_SAE;
++    unsigned payload=BE_READ_2(key->paylen);
+ 	error = ifq_enqueue(&ifp->if_snd, m);
++    if (sae) printf("Nfa765Wifi: EAPOL SAE TX info=0x%x payload=%u enqueue_errno=%d\n",info,payload,error);
+ 	if (error)
+ 		return (error);
+ 	if_start(ifp);
+@@ -319,7 +329,7 @@
+ 	m = ieee80211_get_eapol_key(M_DONTWAIT, MT_DATA,
+ 	    (ni->ni_rsnprotos == IEEE80211_PROTO_WPA) ?
+ 		2 + IEEE80211_WPAIE_MAXLEN :
+-		2 + IEEE80211_RSNIE_MAXLEN);
++		2 + IEEE80211_RSNIE_MAXLEN + 3);
+ 	if (m == NULL)
+ 		return ENOMEM;
+ 	key = mtod(m, struct ieee80211_eapol_key *);
+@@ -344,6 +354,10 @@
+ 		BE_WRITE_2(key->keylen, keylen);
+ 	} else	/* RSN */
+ 		frm = ieee80211_add_rsn(frm, ic, ni);
++    /* hostap copies assoc_rsnxe into M2 and the AP compares it exactly
++     * with AssocReq. Omitting it after advertising H2E causes reason 2. */
++    if (ni->ni_rsnprotos==IEEE80211_PROTO_RSN)
++        frm=ieee80211_add_sae_rsnxe(frm,ni);
+ 
+ 	m->m_pkthdr.len = m->m_len = frm - (u_int8_t *)key;
+ 
+diff -ruN upstream/openbsd/sys/net80211/ieee80211_priv.h openbsd/sys/net80211/ieee80211_priv.h
+--- upstream/openbsd/sys/net80211/ieee80211_priv.h	2026-11-04 00:49:38
++++ openbsd/sys/net80211/ieee80211_priv.h	2026-11-07 07:45:04
+@@ -53,6 +53,10 @@
+ 	 16 * 1 +	/* PMKID List (max 1) */			\
+ 	 4)		/* 11w: Group Integrity Cipher Suite */
+ 
++/* One encoder shared by AssocReq and EAPOL M2. SAE/H2E is currently
++ * implemented only for the explicit 6 GHz station path. */
++u_int8_t *ieee80211_add_sae_rsnxe(u_int8_t *, const struct ieee80211_node *);
++
+ #define IEEE80211_WPAIE_MAXLEN						\
+ 	(4 +		/* MICROSOFT_OUI */				\
+ 	 2 +		/* Version */					\
+diff -ruN upstream/openbsd/sys/net80211/ieee80211_proto.c openbsd/sys/net80211/ieee80211_proto.c
+--- upstream/openbsd/sys/net80211/ieee80211_proto.c	2026-11-04 00:49:39
++++ openbsd/sys/net80211/ieee80211_proto.c	2026-11-07 07:24:22
+@@ -694,11 +694,14 @@
+ 	if (ni->ni_chan == NULL || !IEEE80211_CHAN_HE(ni->ni_chan))
+ 		return;
+ 
++    /* HE-only 6 GHz has no HT capabilities IE and must not invent one. */
++    if (!IEEE80211_IS_CHAN_6GHZ(ni->ni_chan)) {
+ 	/* HE builds upon HT; require HT to be enabled and negotiated. */
+ 	if ((ic->ic_flags & IEEE80211_F_HTON) == 0)
+ 		return;
+ 	if ((ni->ni_flags & IEEE80211_NODE_HT) == 0)
+ 		return;
++    }
+ 
+ 	/* Check that we support HE MCS for a single spatial stream. */
+ 	if (((ic->ic_he_rxmcs_80 & IEEE80211_HE_MCS_FOR_SS_MASK(1)) >>
+@@ -1282,6 +1285,7 @@
+ 				    ieee80211_state_name[nstate]);
+ 			break;
+ 		case IEEE80211_S_SCAN:
++            if (ni->ni_rsnakms==IEEE80211_AKM_SAE) break;
+ 			IEEE80211_SEND_MGMT(ic, ni,
+ 			    IEEE80211_FC0_SUBTYPE_AUTH, 1);
+ 			break;
+@@ -1330,10 +1334,14 @@
+ 				    ifp->if_xname, ieee80211_state_name[ostate],
+ 				    ieee80211_state_name[nstate]);
+ 			break;
+-		case IEEE80211_S_AUTH:
+-			IEEE80211_SEND_MGMT(ic, ni,
+-			    IEEE80211_FC0_SUBTYPE_ASSOC_REQ, 0);
++		case IEEE80211_S_AUTH: {
++            int assoc_error=IEEE80211_SEND_MGMT(ic, ni,
++                IEEE80211_FC0_SUBTYPE_ASSOC_REQ, 0);
++            if (ni->ni_chan && ni->ni_chan!=IEEE80211_CHAN_ANYC &&
++                IEEE80211_IS_CHAN_6GHZ(ni->ni_chan))
++                printf("Nfa765Wifi: ASSOC6 request queued errno=%d\n",assoc_error);
+ 			break;
++        }
+ 		case IEEE80211_S_RUN:
+ 			ieee80211_stop_ampdu_tx(ic, ni, mgt);
+ 			ieee80211_ba_del(ni);
+diff -ruN upstream/openbsd/sys/net80211/ieee80211_var.h openbsd/sys/net80211/ieee80211_var.h
+--- upstream/openbsd/sys/net80211/ieee80211_var.h	2026-11-04 00:49:42
++++ openbsd/sys/net80211/ieee80211_var.h	2026-11-06 19:19:14
+@@ -144,6 +144,8 @@
+ #define IEEE80211_CHANX_80MHZ	0x00000001 /* use of 80 MHz is allowed */
+ #define IEEE80211_CHANX_160MHZ	0x00000002 /* use of 160 MHz is allowed */
+ #define IEEE80211_CHANX_HE	0x00000004 /* 11ax/HE channel */
++#define IEEE80211_CHANX_6GHZ 0x00000008 /* frequency identity, never legacy bitmap */
++#define IEEE80211_IS_CHAN_6GHZ(c) (((c)->ic_xflags & IEEE80211_CHANX_6GHZ) != 0)
+ 
+ /*
+  * Useful combinations of channel characteristics.
+@@ -277,6 +279,9 @@
+ 	u_int8_t		ic_myaddr[IEEE80211_ADDR_LEN];
+ 	struct ieee80211_rateset ic_sup_rates[IEEE80211_MODE_MAX];
+ 	struct ieee80211_channel ic_channels[IEEE80211_CHAN_MAX+1];
++    /* Separate storage: 6 GHz channel 1 must never alias 2.4 GHz channel 1.
++     * These are selected by explicit native join, outside legacy scan maps. */
++    struct ieee80211_channel ic_channels6[234];
+ 	u_char			ic_chan_avail[howmany(IEEE80211_CHAN_MAX,NBBY)];
+ 	u_char			ic_chan_active[howmany(IEEE80211_CHAN_MAX, NBBY)];
+ 	u_char			ic_chan_scan[howmany(IEEE80211_CHAN_MAX,NBBY)];
+@@ -393,6 +398,7 @@
+ 
+ 	u_int8_t		ic_he_mac_cap[IEEE80211_HE_MAC_CAPS_LEN];
+ 	u_int8_t		ic_he_phy_cap[IEEE80211_HE_PHY_CAPS_LEN];
++    uint16_t ic_he_6ghz_capa;
+ 	uint16_t		ic_he_rxmcs_80;
+ 	uint16_t		ic_he_txmcs_80;
+ 	uint16_t		ic_he_rxmcs_160;

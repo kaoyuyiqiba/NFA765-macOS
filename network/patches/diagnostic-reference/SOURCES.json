@@ -1,0 +1,20 @@
+{
+  "sources": [
+    {
+      "file": "patches/diagnostic-reference/linux-v6.6-dp_tx.c",
+      "sha256": "9378f05e9b4a4e4a15be43d49389bd7d495805991632e29f801d62ed32a1010d",
+      "note": "Pinned v6.6 reference from prior delivery; completion reason, try count and WBM rate semantics."
+    },
+    {
+      "file": "patches/diagnostic-reference/linux-local-core.c",
+      "sha256": "d394481253c5d5f8a87298ff436e009debd98e3f152923b13e6f94213301ee91",
+      "note": "Existing local Linux snapshot; exact upstream revision unverified. Used for failure-unwind comparison, not claimed to be v6.6."
+    }
+  ],
+  "functions": [
+    "ath11k_dp_tx_cache_peer_stats",
+    "ath11k_dp_tx_update_txcompl",
+    "ath11k_core_qmi_firmware_ready"
+  ],
+  "limits": "No full PHY bitrate derived from WBM: actual NSS absent. No claim that throughput/root cause is fixed."
+}

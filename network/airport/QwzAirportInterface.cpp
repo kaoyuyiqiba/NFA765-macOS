@@ -1,0 +1,1232 @@
+#include <libkern/OSAtomic.h>
+#include "ExtendedBss.hpp"
+/*
+ * Native Wi-Fi requests, scans and joins over kext/airport_api.h.
+ * Lifecycle messages follow laobamac/itlwm 738d4c6 (airport/CREDITS).
+ * SPDX-License-Identifier: GPL-2.0-only
+ */
+#include "QwzAirportInterface.hpp"
+#include "Scan.hpp"
+#include "Join.hpp"
+#include <kern/clock.h>
+#include <mach/mach_time.h>
+#include <sys/errno.h>
+
+#define super IO80211InfraProtocol
+static_assert(sizeof(IOSkywalkNetworkInterface::RegistrationInfo) == 0x108 &&
+    sizeof(IOSkywalkEthernetInterface::RegistrationInfo) == 0x130, "24H32 registration prefixes");
+static_assert(sizeof(apple80211_rate_set_data) == 0xbc, "extended BSS rate-set layout");
+static_assert(sizeof(apple80211_mcs_index_set_data) == 0x10, "extended BSS HT MCS layout");
+static_assert(sizeof(apple80211_vht_mcs_index_set_data) == 6, "extended BSS VHT MCS layout");
+OSDefineMetaClassAndStructors(QwzAirportInterface, IO80211InfraProtocol);
+static_assert(sizeof(QwzCurrentLink::Channel) == sizeof(apple80211_channel_data), "current channel wire size");
+static_assert(offsetof(apple80211_channel_data, channel) == 4, "current channel wire offset");
+static_assert(APPLE80211_VERSION == 1 && APPLE80211_C_FLAG_20MHZ == QwzCurrentLink::Width20 &&
+    APPLE80211_C_FLAG_40MHZ == QwzCurrentLink::Width40 && APPLE80211_C_FLAG_2GHZ == QwzCurrentLink::Band2 &&
+    APPLE80211_C_FLAG_5GHZ == QwzCurrentLink::Band5 && APPLE80211_C_FLAG_ACTIVE == QwzCurrentLink::Active &&
+    APPLE80211_C_FLAG_DFS == QwzCurrentLink::DFS && APPLE80211_C_FLAG_EXT_ABV == QwzCurrentLink::Above &&
+    APPLE80211_C_FLAG_80MHZ == QwzCurrentLink::Width80 && APPLE80211_C_FLAG_160MHZ == QwzCurrentLink::Width160,
+    "current channel flags agree with Apple headers");
+
+/* Three bands, bounded by the Apple wire capacity. */
+#define QWZ_AIRPORT_MAX_CHAN	APPLE80211_MAX_CHANNELS
+
+bool
+QwzAirportInterface::initWithController(QwzAirport *controller)
+{
+	ether_addr addr;
+	fCtl = nullptr;
+	fScanLock = fJoinLock = nullptr;
+	fScanTc = fJoinTc = nullptr;
+	fRegistration = {};
+
+	if (!IO80211InfraInterface::init())
+		return false;
+	fCtl = controller;
+	fJoinLock = IOLockAlloc();
+	fJoinTc = nullptr;
+	fJoinStopping = fJoinPending = fJoinAssociated = fJoined = fJoinBssValid = false;
+	fMacPending = fMacApplying = false;
+	fMacError = 0;
+	fMacScanRequired = false;
+	fJoinScanTicket = 0;
+	bzero(fMacAddress, sizeof(fMacAddress));
+	fJoinExtendedValid = false;
+	fJoinBeacons.reset();
+	fLqmUpdates = 0;
+	fReportedLqm = -2;
+	fJoinStation = {};
+	fJoinChannel = {};
+	bzero(fJoinExtendedBss, sizeof(fJoinExtendedBss));
+	fJoinOperation = JoinIdle;
+	fJoinSerial = 0;
+	fUnsupportedSecurityCount = 0;
+	fJoinDeadline = 0;
+	bzero(&fJoinRequest, sizeof(fJoinRequest));
+	bzero(fJoinBSSID, sizeof(fJoinBSSID));
+	bzero(fJoinBssInfo, sizeof(fJoinBssInfo));
+	bzero(fJoinBeaconInfo, sizeof(fJoinBeaconInfo));
+	if (fJoinLock == nullptr) return false;
+	fJoinTc = nfa_airport_call_allocate(joinTc, this);
+	if (fJoinTc == nullptr) return false;
+	fRadioLifecycle = {};
+	fPowerReplays = 0;
+	fPowerRecovery.cancel();
+	fScanLock = IOLockAlloc();
+	fScanTc = nullptr;
+	fScanStopping = fScanPending = fScanStarted = false;
+	fScanSerial = fScanGeneration = fScanPolls = 0;
+	fScanAccepted = fScanCompleted = 0;
+	fScanProgress.reset();
+	fScanPublished = 0;
+	fScanStartedAt = 0;
+	fScanHadResult = false;
+	if (fScanLock == nullptr)
+		return false;
+	fScanTc = nfa_airport_call_allocate(scanTc, this);
+	if (fScanTc == nullptr)
+		return false;
+	controller->macAddress(fPermanentMAC);
+	memcpy(addr.octet, fPermanentMAC, sizeof(addr.octet));
+	return IO80211SkywalkInterface::init(controller, &addr);
+}
+
+void
+QwzAirportInterface::releaseRegistrationInfo()
+{
+	fRegistration.reset(mExpansionData ? &mExpansionData->fRegistrationInfo : nullptr,
+	    mExpansionData2 ? &mExpansionData2->fRegistrationInfo : nullptr,
+	    [](void *p, size_t n) { IOFree(p, n); });
+}
+
+bool
+QwzAirportInterface::installRegistrationInfo(const IOSkywalkEthernetInterface::RegistrationInfo &reg)
+{
+	if (!mExpansionData || !mExpansionData2) return false;
+	return fRegistration.install(mExpansionData->fRegistrationInfo,
+	    mExpansionData2->fRegistrationInfo, reg,
+	    [](size_t n) { return IOMalloc(n); },
+	    [](void *p, size_t n) { IOFree(p, n); });
+}
+
+void
+QwzAirportInterface::stop(IOService *provider)
+{
+	stopJoins();
+	stopScans();
+	// These are borrowed by Skywalk, not allocated by its typed allocator.
+	// Both stop->deregisterNetworkInterface and free may otherwise IOFreeType.
+	releaseRegistrationInfo();
+	super::stop(provider);
+}
+
+void
+QwzAirportInterface::free()
+{
+	stopJoins();
+	stopScans();
+	releaseRegistrationInfo();
+	if (fJoinLock != nullptr) { IOLockFree(fJoinLock); fJoinLock = nullptr; }
+	if (fScanLock != nullptr) {
+		IOLockFree(fScanLock);
+		fScanLock = nullptr;
+	}
+	super::free();
+}
+
+void
+QwzAirportInterface::postDriverAvailable(bool available)
+{
+	AirportWCL::DriverAvailability ev = {};
+
+	ev.version = 3;
+	ev.available = available;
+	/* laobamac's reasons: ready / stopped. */
+	ev.reason = available ? 0xe0821803 : 0xe0821804;
+	fCtl->postMessage(this, AirportWCL::DriverAvailable, &ev, sizeof(ev), true);
+	fCtl->setProperty("QwzAirportDriverAvailable", available ? kOSBooleanTrue : kOSBooleanFalse);
+	ALOG("driver %savailable", available ? "" : "not ");
+}
+
+IOReturn
+QwzAirportInterface::setINFRA_ENUMERATED(apple80211_infra_enumerated *data)
+{
+	if (data == nullptr) return kIOReturnBadArgument;
+	/* QWZMAC: airportd can subscribe after the initial ready event. Replay
+	 * current availability after enumeration so auto-join sees it. Send
+	 * only to user space: another WCL reset/ready would rotate the MAC.
+	 * The diagnostic property records a send attempt, not delivery. */
+	if (fRadioLifecycle.available && !fRadioLifecycle.resetPending) {
+		AirportWCL::DriverAvailability ev = {};
+		ev.version = 3;
+		ev.available = 1;
+		ev.reason = 0xe0821803;
+		IO80211SkywalkInterface::postMessage(AirportWCL::DriverAvailable,
+		    &ev, sizeof(ev), false);
+		fCtl->setProperty("QwzAirportAvailabilityReplayAttempted", kOSBooleanTrue);
+	}
+	return kIOReturnSuccess;
+}
+
+void
+QwzAirportInterface::radioChanged(int state)
+{
+	if (state == QWZMAC_RADIO_GOING_DOWN || state == QWZMAC_RADIO_DOWN) {
+		fPowerRecovery.cancel();
+		finishScan(kIOReturnAborted);
+		finishJoin(kIOReturnOffline);
+		disconnectJoin();
+		IOLockLock(fJoinLock);
+		++fJoinSerial;
+		fJoinOperation = JoinIdle;
+		QwzJoin::wipe(&fJoinRequest, sizeof(fJoinRequest));
+		IOLockUnlock(fJoinLock);
+	}
+	if (state == QWZMAC_RADIO_UP) {
+		IOLockLock(fJoinLock);
+		if (!fMacApplying && !fMacPending) fMacError = 0;
+		IOLockUnlock(fJoinLock);
+	}
+	// GOING_DOWN and DOWN may arrive separately or be coalesced. Pair
+	// exactly one reset begin with the ready completion in either case.
+	bool afterReset = fRadioLifecycle.resetPending;
+	unsigned actions = QwzRadio::transition(fRadioLifecycle, state);
+	if (actions & QwzRadio::BeginReset) {
+		uint32_t reset = 0;
+		fCtl->postMessage(this, AirportWCL::ResetInterface, &reset, sizeof(reset), true);
+	}
+	if (actions & QwzRadio::EndReset) {
+		uint32_t reset = 1;
+		fCtl->postMessage(this, AirportWCL::ResetInterface, &reset, sizeof(reset), true);
+	}
+	if (actions & QwzRadio::Unavailable) postDriverAvailable(false);
+	if (actions & QwzRadio::Available) {
+		if (afterReset) fPowerRecovery.arm();
+		postDriverAvailable(true);
+	}
+	if (state == QWZMAC_RADIO_UP) restorePower();
+	fCtl->setProperty("QwzAirportResetPending", fRadioLifecycle.resetPending ?
+	    kOSBooleanTrue : kOSBooleanFalse);
+}
+
+void
+QwzAirportInterface::restorePower()
+{
+	if (!fPowerRecovery.take()) return;
+	// WCL can merge sleep and wake while unavailable, leaving scans stopped.
+	// Reapply the user's ON request once WCL has processed firmware-ready.
+	static_assert(sizeof(QwzPower::Data) == sizeof(apple80211_power_data),
+	    "POWER wire ABI");
+	static_assert(offsetof(QwzPower::Data, state) ==
+	    offsetof(apple80211_power_data, power_state), "POWER state offset");
+	QwzPower::recover(true, fCtl->radioOn(),
+	    [this]() { return fCtl->powerRequest(); },
+	    [this](unsigned request, unsigned command, QwzPower::Data *data, size_t size) {
+		// radioTc enters the shared gate from a thread_call. Apple's
+		// synchronous IOUC router requires inGate() && !onThread().
+		// Never move this to a work-queue/timer callback.
+		int result = routeIoctlToWcl(request, command, data, size);
+		fCtl->setProperty("QwzAirportPowerReplayRouteStatus",
+		    static_cast<uint32_t>(result), 32);
+		return result;
+	    },
+	    [this](QwzPower::Data *data) {
+		return static_cast<int>(fCtl->setPOWER(this,
+		    reinterpret_cast<apple80211_power_data *>(data)));
+	    },
+	    [this]() { postMessage(APPLE80211_M_POWER_CHANGED, nullptr, 0, true); },
+	    [this](QwzPower::Request intent, int result) {
+		fCtl->setProperty("QwzAirportPowerReplayCount", ++fPowerReplays, 32);
+		fCtl->setProperty("QwzAirportPowerReplayStatus", static_cast<uint32_t>(result), 32);
+		ALOG("restore power intent %u after firmware ready: 0x%x", intent.serial, result);
+	    });
+}
+
+IOReturn
+QwzAirportInterface::getOP_MODE(apple80211_opmode_data *od)
+{
+	if (od == nullptr)
+		return kIOReturnBadArgument;
+	od->version = APPLE80211_VERSION;
+	od->op_mode = APPLE80211_M_STA;
+	return kIOReturnSuccess;
+}
+
+IOReturn
+QwzAirportInterface::getPOWERSAVE(apple80211_powersave_data *pd)
+{
+	if (pd == nullptr)
+		return kIOReturnBadArgument;
+	pd->version = APPLE80211_VERSION;
+	pd->powersave_level = APPLE80211_POWERSAVE_MODE_DISABLED;
+	return kIOReturnSuccess;
+}
+
+IOReturn
+QwzAirportInterface::getSUPPORTED_CHANNELS(apple80211_sup_channel_data *ad)
+{
+	qwzmac_chan *ch;
+	int n;
+
+	if (ad == nullptr)
+		return kIOReturnBadArgument;
+	ch = (qwzmac_chan *)IOMalloc(sizeof(*ch) * QWZ_AIRPORT_MAX_CHAN);
+	if (ch == nullptr)
+		return kIOReturnNoMemory;
+	n = fCtl->driver()->channels(fCtl->driver()->dev, ch, QWZ_AIRPORT_MAX_CHAN);
+	ad->version = APPLE80211_VERSION;
+	ad->num_channels = 0;
+	for (int i = 0; i < n; i++) {
+		apple80211_channel *c = &ad->supported_channels[ad->num_channels++];
+		c->version = APPLE80211_VERSION;
+		c->channel = ch[i].channel;
+		/* The flags laobamac reports here (Ventura's convention). */
+		c->flags = APPLE80211_C_FLAG_ACTIVE | APPLE80211_C_FLAG_20MHZ |
+		    ((ch[i].flags & QWZMAC_CHAN_6GHZ) ? 0x2000 :
+            (ch[i].flags & QWZMAC_CHAN_5GHZ) ? APPLE80211_C_FLAG_5GHZ :
+		    APPLE80211_C_FLAG_2GHZ);
+	}
+	IOFree(ch, sizeof(*ch) * QWZ_AIRPORT_MAX_CHAN);
+	return n > 0 ? kIOReturnSuccess : kIOReturnNotReady;
+}
+
+IOReturn
+QwzAirportInterface::getHW_SUPPORTED_CHANNELS(apple80211_sup_channel_data *ad)
+{
+	return getSUPPORTED_CHANNELS(ad);
+}
+
+/* The CHANNELS_INFO layout (0x2720 bytes) is laobamac's, airport/WCL.hpp. */
+IOReturn
+QwzAirportInterface::getCHANNELS_INFO(apple80211_channels_info *data)
+{
+	AirportWCL::NativeChannelInfo *info = (AirportWCL::NativeChannelInfo *)data;
+	apple80211_country_code_data cc;
+	qwzmac_chan *ch;
+	int n;
+
+	if (data == nullptr)
+		return kIOReturnBadArgument;
+	ch = (qwzmac_chan *)IOMalloc(sizeof(*ch) * QWZ_AIRPORT_MAX_CHAN);
+	if (ch == nullptr)
+		return kIOReturnNoMemory;
+	n = fCtl->driver()->channels(fCtl->driver()->dev, ch, QWZ_AIRPORT_MAX_CHAN);
+	bzero(info, sizeof(*info));
+	for (int i = 0; i < n; i++)
+		AirportWCL::appendChannel(*info, ch[i].channel,
+		    (ch[i].flags & QWZMAC_CHAN_5GHZ) != 0, false,
+		    (ch[i].flags & QWZMAC_CHAN_PASSIVE) != 0,
+		    (ch[i].flags & QWZMAC_CHAN_40MHZ) != 0,
+		    (ch[i].flags & QWZMAC_CHAN_80MHZ) != 0,
+            (ch[i].flags & QWZMAC_CHAN_6GHZ) != 0);
+	IOFree(ch, sizeof(*ch) * QWZ_AIRPORT_MAX_CHAN);
+	if (fCtl->getCOUNTRY_CODE(this, &cc) == kIOReturnSuccess)
+		memcpy(info->country, cc.cc, sizeof(cc.cc));
+	return info->count ? kIOReturnSuccess : kIOReturnNotReady;
+}
+
+/* The WCL_CHANNELS_INFO layout (0xc86 bytes) is laobamac's, airport/WCL.hpp. */
+IOReturn
+QwzAirportInterface::getWCL_CHANNELS_INFO(apple80211ChannelInfo *data)
+{
+	AirportWCL::ChannelInfo *info = (AirportWCL::ChannelInfo *)data;
+	apple80211_country_code_data cc;
+	qwzmac_chan *ch;
+	int n;
+
+	if (data == nullptr)
+		return kIOReturnBadArgument;
+	ch = (qwzmac_chan *)IOMalloc(sizeof(*ch) * QWZ_AIRPORT_MAX_CHAN);
+	if (ch == nullptr)
+		return kIOReturnNoMemory;
+	n = fCtl->driver()->channels(fCtl->driver()->dev, ch, QWZ_AIRPORT_MAX_CHAN);
+	bzero(info, sizeof(*info));
+	for (int i = 0; i < n && info->count < 400; i++) {
+		AirportWCL::ChannelEntry &e = info->channels[info->count++];
+		bool five = (ch[i].flags & QWZMAC_CHAN_5GHZ) != 0;
+
+		e.channel = (uint8_t)ch[i].channel;
+		bool six=(ch[i].flags & QWZMAC_CHAN_6GHZ)!=0;
+        info->supports6GHz |= six;
+        e.channelSpec = (uint16_t)(ch[i].channel | (six ? 0x5000 : five ? 0xd000 : 0x1000));
+		if (ch[i].flags & QWZMAC_CHAN_PASSIVE)
+			e.flags |= 4;
+	}
+	IOFree(ch, sizeof(*ch) * QWZ_AIRPORT_MAX_CHAN);
+	if (fCtl->getCOUNTRY_CODE(this, &cc) == kIOReturnSuccess)
+		memcpy(info->country, cc.cc, 3);
+	return info->count ? kIOReturnSuccess : kIOReturnNotReady;
+}
+
+IOReturn
+QwzAirportInterface::getHW_ADDR(apple80211_hw_mac_address *data)
+{
+	AirportWCL::HardwareAddress v;
+
+	if (data == nullptr)
+		return kIOReturnBadArgument;
+	if (!AirportWCL::copyHardwareAddress(fPermanentMAC, v))
+		return kIOReturnNotReady;
+	/*
+	 * Version and address only (bytes 0..9): AppleBCMWLANCore::getHW_ADDR()
+	 * writes no further on 25G241, and the header has no size for it.
+	 */
+	memcpy(data, &v, offsetof(AirportWCL::HardwareAddress, padding));
+	return kIOReturnSuccess;
+}
+
+IOReturn
+QwzAirportInterface::getNSS(apple80211_nss_data *data)
+{
+	return fCtl->gate()->runAction(joinCommand, this, (void *)15, data);
+}
+
+/* No low-latency or P2P session. */
+IOReturn
+QwzAirportInterface::getWCL_LOW_LATENCY_INFO(apple80211_low_latency_info *data)
+{
+	if (data == nullptr)
+		return kIOReturnBadArgument;
+	bzero(data, 4);
+	return kIOReturnSuccess;
+}
+
+/* Fast lane (QoS marking) off is fine; on is not supported. */
+IOReturn
+QwzAirportInterface::setWCL_UPDATE_FAST_LANE(apple80211_fastlane *data)
+{
+	const uint8_t *b = (const uint8_t *)data;
+
+	if (data == nullptr)
+		return kIOReturnBadArgument;
+	return (b[0] || b[1]) ? kIOReturnUnsupported : kIOReturnSuccess;
+}
+
+IOReturn
+QwzAirportInterface::getHardwareAddress(ether_addr *address)
+{
+	if (!address) return kIOReturnBadArgument;
+	fCtl->macAddress(reinterpret_cast<uint8_t *>(address));
+	return kIOReturnSuccess;
+}
+
+IOReturn
+QwzAirportInterface::setMacAddress(ether_addr &addresses)
+{
+	/* WCL may rotate during an unfinished association. The controller gate
+	 * cancels that identity's join and serializes the new MAC before rejoin. */
+	return fCtl->setHardwareAddress(&addresses, 6);
+}
+
+/* All WCL messages and request state transitions run in the front gate.
+ * Firmware commands and cache copying run on an ONCE thread call outside it. */
+IOReturn QwzAirportInterface::setWCL_SCAN_REQ(apple80211ScanRequest *request)
+{
+	if (request == nullptr) return kIOReturnBadArgument;
+	return fCtl->gate()->runAction(scanCommand, this, request);
+}
+IOReturn QwzAirportInterface::setWCL_SCAN_ABORT(void *)
+{
+	return fCtl->gate()->runAction(scanCommand, this, nullptr);
+}
+
+/* Keep WCL's advisory, as the reference drivers do. Firmware scan timing
+ * and passive/DFS rules remain with qwz. */
+IOReturn
+QwzAirportInterface::setWCL_SET_SCAN_HOME_AWAY_TIME(scanHomeAndAwayTime *data)
+{
+	if (data == nullptr) return kIOReturnBadArgument;
+	fCtl->setProperty("QwzAirportScanHomeAwayHint", data, 8);
+	// WCL has reached FW_LOADED. Continue on radioTc: synchronous IOUC
+	// calls are forbidden on this work-queue thread.
+	if (fPowerRecovery.acknowledge()) fCtl->wclFirmwareReady();
+	return kIOReturnSuccess;
+}
+
+void QwzAirportInterface::finishScan(IOReturn status)
+{
+	IOLockLock(fScanLock);
+	bool pending = fScanPending;
+	fScanPending = false;
+	++fScanSerial; // invalidate an in-flight poll/snapshot
+	IOLockUnlock(fScanLock);
+	if (pending) {
+		uint64_t elapsedNs;
+		absolutetime_to_nanoseconds(mach_absolute_time() - fScanStartedAt, &elapsedNs);
+		fCtl->setProperty("QwzAirportScanElapsedMs", elapsedNs / 1000000, 64);
+		fCtl->setProperty("QwzAirportScanCompleted", ++fScanCompleted, 32);
+		fCtl->setProperty("QwzAirportScanStatus", static_cast<uint32_t>(status), 32);
+		ALOG("scan done: 0x%x", status);
+		fCtl->postMessage(this, AirportWCL::ScanDone, &status, sizeof(status), true);
+	}
+}
+
+IOReturn QwzAirportInterface::scanCommand(OSObject *, void *a0, void *a1,
+    void *a2, void *)
+{
+	auto self = static_cast<QwzAirportInterface *>(a0);
+	if (a2 != nullptr) {
+		auto batch = static_cast<ScanBatch *>(a2);
+		IOLockLock(self->fScanLock);
+		bool valid = !self->fScanStopping && self->fScanPending &&
+		    self->fScanSerial == batch->serial;
+		AirportWCL::ScanRequest request = self->fScanRequest;
+		IOLockUnlock(self->fScanLock);
+		if (!valid) return kIOReturnAborted;
+		unsigned published = 0;
+		for (int i = 0; i < batch->count; ++i) {
+			const auto &b = batch->networks[i];
+			if (request.ssidLength && (b.ssid_len != request.ssidLength ||
+			    memcmp(b.ssid, request.ssid, b.ssid_len))) continue;
+			if (!AirportWCL::scanChannelSelected(b.freq_mhz >= 5935 ? request.channels6 : request.channels,
+			    request.channelCount != 0, b.channel)) continue;
+			QwzScan::Message message;
+			size_t length = QwzScan::encode(b, message);
+			if (length && self->fScanProgress.publish(b, batch->complete)) {
+				if (!self->fScanHadResult) {
+					uint64_t ns;
+					absolutetime_to_nanoseconds(mach_absolute_time() - self->fScanStartedAt, &ns);
+					self->fScanHadResult = true;
+					self->fCtl->setProperty("QwzAirportScanFirstResultMs", ns / 1000000, 64);
+				}
+				++self->fScanPublished;
+				self->fCtl->postMessage(self, AirportWCL::ScanResult,
+				    &message, length, true);
+				++published;
+				// A newly discovered AP can make WCL abort this scan and join
+				// synchronously. Never deliver its remaining old batch afterwards.
+				IOLockLock(self->fScanLock);
+				valid = !self->fScanStopping && self->fScanPending && self->fScanSerial == batch->serial;
+				IOLockUnlock(self->fScanLock);
+				if (!valid) return kIOReturnAborted;
+			}
+		}
+		self->fCtl->setProperty("QwzAirportScanPublished", self->fScanPublished, 32);
+		if (batch->complete) {
+			self->fCtl->setProperty("QwzAirportScanResults", published, 32);
+			self->finishScan(batch->status);
+		}
+		return kIOReturnSuccess;
+	}
+	if (a1 == nullptr) {
+		self->finishScan(kIOReturnAborted);
+		return kIOReturnSuccess;
+	}
+	AirportWCL::ScanRequest request;
+	// 0x1550 is the native 0x58 header plus 400 channel entries (laobamac).
+	if (!AirportWCL::decodeScan(a1, 0x1550, request))
+		return kIOReturnBadArgument;
+	self->fCtl->setProperty("QwzAirportScanType", request.type, 32);
+	self->fCtl->setProperty("QwzAirportScanChannelCount", request.channelCount, 32);
+	// Channel mask and passive mode are applied by the hardware scan owner.
+	if (!QwzScan::supported(request)) {
+		ALOG("scan request unsupported: id=%u type=%u ssidLength=%u channels=%u",
+		    request.identifier, request.type, request.ssidLength, request.channelCount);
+		return kIOReturnUnsupported;
+	}
+	if (!self->fCtl->radioOn()) return kIOReturnNotReady;
+	if (self->fJoinPending) return kIOReturnBusy;
+	IOLockLock(self->fScanLock);
+	if (self->fScanStopping || self->fScanPending) {
+		IOLockUnlock(self->fScanLock);
+		return kIOReturnBusy;
+	}
+	self->fScanRequest = request;
+	self->fScanPending = true;
+	self->fScanStarted = false;
+	self->fScanPolls = 0;
+	self->fScanProgress.reset();
+	self->fScanPublished = 0;
+	self->fScanStartedAt = mach_absolute_time();
+	self->fScanHadResult = false;
+	uint32_t serial = ++self->fScanSerial;
+	IOLockUnlock(self->fScanLock);
+	self->fCtl->setProperty("QwzAirportScanAccepted", ++self->fScanAccepted, 32);
+	self->fCtl->setProperty("QwzAirportScanIdentifier", request.identifier, 32);
+	self->fCtl->setProperty("QwzAirportScanFirstResultMs", 0ULL, 64);
+	ALOG("scan request %u type %u", request.identifier, request.type);
+	self->scheduleScan(0, serial);
+	return kIOReturnSuccess;
+}
+
+void QwzAirportInterface::scheduleScan(unsigned milliseconds, uint32_t serial)
+{
+	IOLockLock(fScanLock);
+	if (!fScanStopping && fScanPending && fScanSerial == serial) {
+		if (milliseconds) {
+			uint64_t deadline;
+			clock_interval_to_deadline(milliseconds, kMillisecondScale, &deadline);
+			nfa_airport_call_enter_delayed(fScanTc, deadline);
+		} else nfa_airport_call_enter(fScanTc);
+	}
+	IOLockUnlock(fScanLock);
+}
+
+void QwzAirportInterface::scanTc(thread_call_param_t p0, thread_call_param_t)
+{
+	auto self = static_cast<QwzAirportInterface *>(p0);
+	IOLockLock(self->fScanLock);
+	if (self->fScanStopping || !self->fScanPending) {
+		IOLockUnlock(self->fScanLock);
+		return;
+	}
+	uint32_t serial = self->fScanSerial, generation = self->fScanGeneration;
+	bool started = self->fScanStarted;
+	qwzmac_scan_request request = QwzScan::driverRequest(self->fScanRequest);
+	unsigned polls = ++self->fScanPolls;
+	IOLockUnlock(self->fScanLock);
+	const auto drv = self->fCtl->driver();
+	int error = started ? drv->scan_poll(drv->dev, generation) :
+	    drv->scan_start(drv->dev, &request, &generation);
+	if (!started && error == 0) {
+		IOLockLock(self->fScanLock);
+		if (self->fScanSerial == serial) {
+			self->fScanGeneration = generation;
+			self->fScanStarted = true;
+		}
+		IOLockUnlock(self->fScanLock);
+		self->scheduleScan(250, serial);
+		return;
+	}
+    // WCL may abort after a partial result, then submit its next channel
+    // batch before the previous firmware cycle completes. Retry only
+    // submission, never relabel that old cycle as the new request's results.
+    if (!started && error == EBUSY && polls < 80) {
+        self->scheduleScan(250, serial);
+        return;
+    }
+	bool progress = error == EINPROGRESS && polls < 80;
+	ScanBatch batch = {serial, nullptr, 0, (error == 0 || progress) ? kIOReturnSuccess :
+	    (error == EINPROGRESS || (!started && error == EBUSY)) ? kIOReturnTimeout : kIOReturnError, !progress};
+	const size_t bytes = 128 * sizeof(qwzmac_scan_bss);
+	if (error == 0 || progress) {
+		batch.networks = static_cast<qwzmac_scan_bss *>(IOMalloc(bytes));
+		if (batch.networks == nullptr) { batch.status = kIOReturnNoMemory; batch.complete = true; }
+		else batch.count = progress ? drv->scan_progress(drv->dev, generation, batch.networks, 128) :
+		    drv->scan_snapshot(drv->dev, generation, batch.networks, 128);
+	}
+	if (batch.complete) {
+        self->fCtl->setProperty("QwzAirportScanBackendError", static_cast<uint32_t>(error), 32);
+        self->fCtl->setProperty("QwzAirportScanBackendTicket", started ? generation : 0, 32);
+        ALOG("scan worker: ticket=%u errno=%d results=%d polls=%u", generation, error, batch.count, polls);
+    }
+	self->fCtl->gate()->runAction(scanCommand, self, nullptr, &batch);
+	if (batch.networks != nullptr) IOFree(batch.networks, bytes);
+	if (!batch.complete) self->scheduleScan(250, serial);
+}
+
+void QwzAirportInterface::stopScans()
+{
+	if (fScanLock == nullptr) return;
+	IOLockLock(fScanLock);
+	fScanStopping = true;
+	fScanPending = false;
+	++fScanSerial;
+	IOLockUnlock(fScanLock);
+	if (fScanTc != nullptr) {
+		qwz_airport_call_stop(fScanTc);
+		nfa_airport_call_free(fScanTc);
+		fScanTc = nullptr;
+	}
+}
+
+/* Record only the operation name; never inspect key/password payloads.
+ * Unsupported remains Unsupported until its ABI and semantics are implemented. */
+IOReturn QwzAirportInterface::unsupportedSecurityRequest(const char *name)
+{
+    // Atomics keep simultaneous getter/setter diagnostics bounded too.
+    SInt32 count = OSIncrementAtomic(&fUnsupportedSecurityCount) + 1;
+    if (fCtl) {
+        fCtl->setProperty("QwzAirportLastUnsupportedSecurityRequest", name);
+        fCtl->setProperty("QwzAirportUnsupportedSecurityCount", static_cast<uint32_t>(count), 32);
+    }
+#ifdef NFA_TARGETED_DEBUG
+    if (count <= 32) qwz_airport_log("security request unsupported: %s", name);
+#endif
+    return kIOReturnUnsupported;
+}
+
+IOReturn QwzAirportInterface::setWCL_ASSOCIATE(apple80211AssocCandidates *request)
+{
+	return fCtl->gate()->runAction(joinCommand, this, (void *)1, request);
+}
+IOReturn QwzAirportInterface::setWCL_JOIN_ABORT(void *)
+{
+	return fCtl->gate()->runAction(joinCommand, this, (void *)2);
+}
+IOReturn QwzAirportInterface::setWCL_LEAVE_NETWORK(apple80211_leave_network *)
+{
+	return fCtl->gate()->runAction(joinCommand, this, (void *)3);
+}
+
+IOReturn QwzAirportInterface::setWCL_LINK_STATE_UPDATE(apple80211_wcl_update_link_state *data)
+{
+	QwzLink::Update update;
+	if (!QwzLink::decode(data, 16, update)) return kIOReturnBadArgument;
+	// WCLNetManager::setCurrentBSS synchronously requires this command to
+	// succeed. Returning Unsupported makes it leave an already keyed BSS.
+	// Use the native interface APIs so WCL's current AP and link agree.
+	if (update.up) {
+		if (update.updateAddress) {
+			ether_addr address;
+			memcpy(address.octet, update.bssid, sizeof(address.octet));
+			setCurrentApAddress(&address);
+		}
+		if (update.reportState)
+			setLinkState(kIO80211NetworkLinkUp, 0, false, 0);
+	} else {
+		setCurrentApAddress(nullptr);
+		setLinkState(kIO80211NetworkLinkDown, 0, update.debounce != 0, update.debounce);
+	}
+	fCtl->setProperty("QwzAirportWclLinkUp", update.up);
+	fCtl->setProperty("QwzAirportWclLinkDebounce", update.debounce, 32);
+	return kIOReturnSuccess;
+}
+
+IOReturn QwzAirportInterface::setWCL_LINK_UP_DONE(void *)
+{
+	// Firmware power is already configured by the backend. Acknowledge
+	// WCL's completion; there is no additional Broadcom power-manager step.
+	fCtl->setProperty("QwzAirportWclLinkUpDone", true);
+	return kIOReturnSuccess;
+}
+IOReturn QwzAirportInterface::getWCL_EXTENDED_BSS_INFO(apple80211_extended_bss_info *out)
+{
+	return fCtl->gate()->runAction(joinCommand, this, (void *)7, out);
+}
+IOReturn QwzAirportInterface::getWCL_BSS_INFO(apple80211_beacon_msg *out)
+{
+	return fCtl->gate()->runAction(joinCommand, this, (void *)5, out);
+}
+IOReturn QwzAirportInterface::getBEACON_INFO(apple80211_beacon_info_t *out)
+{
+	return fCtl->gate()->runAction(joinCommand, this, (void *)6, out);
+}
+IOReturn QwzAirportInterface::getCHANNEL(apple80211_channel_data *out)
+{
+	return fCtl->gate()->runAction(joinCommand, this, (void *)9, out);
+}
+IOReturn QwzAirportInterface::getRSSI(apple80211_rssi_data *out)
+{
+	return fCtl->gate()->runAction(joinCommand, this, (void *)10, out);
+}
+IOReturn QwzAirportInterface::getRATE(apple80211_rate_data *out)
+{
+	return fCtl->gate()->runAction(joinCommand, this, (void *)11, out);
+}
+IOReturn QwzAirportInterface::getMCS(apple80211_mcs_data *out)
+{
+	return fCtl->gate()->runAction(joinCommand, this, (void *)12, out);
+}
+IOReturn QwzAirportInterface::getMCS_VHT(apple80211_mcs_vht_data *out)
+{
+	return fCtl->gate()->runAction(joinCommand, this, (void *)13, out);
+}
+IOReturn QwzAirportInterface::getGUARD_INTERVAL(apple80211_guard_interval_data *out)
+{
+	return fCtl->gate()->runAction(joinCommand, this, (void *)14, out);
+}
+
+void QwzAirportInterface::finishJoin(IOReturn error)
+{
+	if (!fJoinPending) return;
+	fJoinPending = false;
+	AirportWCL::ConnectionEvent event = {};
+	event.status = error ? 1 : 0;
+	event.reason = error == kIOReturnTimeout ? 1004 : 0;
+	memcpy(event.peers[0].bssid, fJoinBSSID, 6);
+	event.peers[0].driverStatus = error;
+	fCtl->setProperty("QwzAirportJoinStatus", static_cast<uint32_t>(error), 32);
+	fCtl->postMessage(this, AirportWCL::ConnectComplete, &event, sizeof(event), true);
+}
+void QwzAirportInterface::disconnectJoin()
+{
+	fJoinExtendedValid = false;
+	fJoinBeacons.reset();
+	fJoinStation = {};
+	fJoinChannel = {};
+	if (fJoined) {
+		if (fReportedLqm != -2) setLQM(static_cast<unsigned long long>(-2LL));
+		fReportedLqm = -2;
+		AirportWCL::LinkStatusEvent event = {};
+		memcpy(event.bssid, fJoinBSSID, 6);
+		event.reason = 255;
+		fCtl->postMessage(this, AirportWCL::LinkStatus, &event, sizeof(event), true);
+	}
+	fJoined = fJoinAssociated = fJoinBssValid = false;
+	fCtl->nativeLink(false, 0);
+}
+
+IOReturn QwzAirportInterface::joinCommand(OSObject *, void *a0, void *a1,
+    void *a2, void *)
+{
+	auto self = static_cast<QwzAirportInterface *>(a0);
+	unsigned operation = static_cast<unsigned>(reinterpret_cast<uintptr_t>(a1));
+	if (operation >= 9 && operation <= 15) {
+		if (!a2) return kIOReturnBadArgument;
+		if (self->fJoinStation.state != 4) return kIOReturnNotReady;
+		/* The snapshot is taken at join, but airportd keeps asking for signal,
+		 * rate and MCS: refresh it from the driver (a quick read, no firmware
+		 * call) while still on the same BSS. */
+		if (operation != 9) {
+			qwzmac_sta_info fresh;
+			auto drv = self->fCtl->driver();
+			if (drv->sta_info(drv->dev, &fresh) == 0 && fresh.state == 4 &&
+			    !memcmp(fresh.bssid, self->fJoinStation.bssid, 6)) {
+				self->fJoinStation = fresh;
+				self->fCtl->refreshNativeRate(fresh.rate_bps);
+			}
+		}
+		if (operation == 12) {
+			if (self->fJoinStation.mcs < 0) return kIOReturnNotReady;
+			auto out = static_cast<apple80211_mcs_data *>(a2);
+			bzero(out, sizeof(*out));
+			out->version = APPLE80211_VERSION;
+			out->index = self->fJoinStation.mcs > 0 ? static_cast<uint32_t>(self->fJoinStation.mcs) : 0;
+			return kIOReturnSuccess;
+		}
+		if (operation == 13) {
+			if (!self->fJoinStation.rate_bps || !self->fJoinStation.nss ||
+			    !self->fJoinStation.tx_width_mhz) return kIOReturnNotReady;
+			/* On an 802.11ac/ax link macOS reads MCS, streams, width and guard
+			 * interval from this one request; without it wdutil shows 0. */
+			auto out = static_cast<apple80211_mcs_vht_data *>(a2);
+			bzero(out, sizeof(*out));
+			out->version = APPLE80211_VERSION;
+			out->index = self->fJoinStation.mcs > 0 ? static_cast<uint32_t>(self->fJoinStation.mcs) : 0;
+			out->nss = self->fJoinStation.nss;
+			out->bw = self->fJoinStation.tx_width_mhz;
+			out->guard_interval = self->fJoinStation.gi_ns;
+			return kIOReturnSuccess;
+		}
+		if (operation == 14) {
+			if (!self->fJoinStation.gi_ns) return kIOReturnNotReady;
+			auto out = static_cast<apple80211_guard_interval_data *>(a2);
+			bzero(out, sizeof(*out));
+			out->version = APPLE80211_VERSION;
+			out->interval = self->fJoinStation.gi_ns;
+			return kIOReturnSuccess;
+		}
+		if (operation == 15) {
+			if (!self->fJoinStation.nss) return kIOReturnNotReady;
+			auto out = static_cast<apple80211_nss_data *>(a2);
+			bzero(out, sizeof(*out)); out->version = APPLE80211_VERSION;
+			out->nss = self->fJoinStation.nss;
+			return kIOReturnSuccess;
+		}
+		if (operation == 9) {
+			if (!self->fJoinChannel.number) return kIOReturnNotReady;
+			memcpy(a2, &self->fJoinChannel, sizeof(self->fJoinChannel));
+		} else if (operation == 10) {
+			auto out = static_cast<apple80211_rssi_data *>(a2);
+			bzero(out, sizeof(*out));
+			out->version = APPLE80211_VERSION; out->num_radios = 1;
+			out->rssi_unit = APPLE80211_UNIT_DBM;
+			out->rssi[0] = out->aggregate_rssi = out->rssi_ext[0] =
+			    out->aggregate_rssi_ext = self->fJoinStation.rssi_dbm;
+		} else {
+			if (!self->fJoinStation.rate_bps) return kIOReturnNotReady;
+			auto out = static_cast<apple80211_rate_data *>(a2);
+			bzero(out, sizeof(*out));
+			out->version = APPLE80211_VERSION; out->num_radios = 1;
+			out->rate[0] = QwzCurrentLink::rateMbps(self->fJoinStation.rate_bps);
+		}
+		return kIOReturnSuccess;
+	}
+	if (operation == 7) {
+		if (!a2 || !self->fJoinExtendedValid) return kIOReturnNotReady;
+		memcpy(a2, self->fJoinExtendedBss, sizeof(self->fJoinExtendedBss));
+		return kIOReturnSuccess;
+	}
+	if (operation == 16) {
+		IOLockLock(self->fJoinLock);
+		bool stopped = self->fJoinStopping;
+		IOLockUnlock(self->fJoinLock);
+		return stopped ? kIOReturnAborted :
+		    self->fCtl->publishMacAddress(static_cast<const uint8_t *>(a2));
+	}
+	if (operation == 8) {
+		int error = *static_cast<int *>(a2);
+		IOLockLock(self->fJoinLock);
+		self->fMacApplying = false;
+		self->fMacError = error;
+		if (!error) {
+			self->fMacScanRequired = true;
+			if (self->fJoinPending && self->fJoinRequest.secured == 2 &&
+			    self->fJoinOperation == JoinApply) {
+				self->fJoinOperation = JoinRescan;
+				self->fJoinScanTicket = 0;
+			}
+		}
+		bool stopped = self->fJoinStopping;
+		uint32_t serial = self->fJoinSerial;
+		IOLockUnlock(self->fJoinLock);
+		self->fCtl->setProperty("QwzAirportMACStatus", static_cast<uint32_t>(error), 32);
+		self->fCtl->setProperty("QwzAirportMACPending", false);
+		ALOG("MAC worker complete errno=%d join_pending=%u", error, self->fJoinPending);
+		if (stopped) return kIOReturnAborted;
+		if (error && self->fJoinPending) {
+			self->finishJoin(kIOReturnError);
+			self->disconnectJoin();
+			IOLockLock(self->fJoinLock);
+			self->fJoinOperation = JoinLeave;
+			IOLockUnlock(self->fJoinLock);
+		}
+		self->scheduleJoin(0, serial);
+		return error ? kIOReturnError : kIOReturnSuccess;
+	}
+	if (operation == 5 || operation == 6) {
+		if (!a2 || !self->fJoinBssValid) return kIOReturnNotReady;
+		if (operation == 5) memcpy(a2, self->fJoinBssInfo, sizeof(self->fJoinBssInfo));
+		else memcpy(a2, self->fJoinBeaconInfo, sizeof(self->fJoinBeaconInfo));
+		return kIOReturnSuccess;
+	}
+	if (!self->fCtl->nativeDataMode()) return kIOReturnNotReady;
+	if (operation == 4) {
+		auto batch = static_cast<JoinBatch *>(a2);
+		IOLockLock(self->fJoinLock);
+		bool valid = !self->fJoinStopping && self->fJoinSerial == batch->serial;
+		IOLockUnlock(self->fJoinLock);
+		if (!valid) return kIOReturnAborted;
+		if (batch->operation == JoinLeave) {
+			IOLockLock(self->fJoinLock);
+			self->fJoinOperation = JoinIdle;
+			IOLockUnlock(self->fJoinLock);
+			return kIOReturnSuccess;
+		}
+		if (self->fJoinPending && mach_absolute_time() >= self->fJoinDeadline)
+			batch->error = ETIMEDOUT;
+		if (batch->operation == JoinRescan &&
+		    (!batch->error || batch->error == EINPROGRESS || batch->error == EBUSY)) {
+			IOLockLock(self->fJoinLock);
+			self->fJoinScanTicket = batch->scanTicket;
+			bool complete = !batch->error && !batch->scanTicket;
+			if (complete) {
+				self->fMacScanRequired = false;
+				self->fJoinOperation = JoinApply;
+			}
+			IOLockUnlock(self->fJoinLock);
+			self->scheduleJoin(complete ? 0 : 250, batch->serial);
+			return kIOReturnSuccess;
+		}
+		if (batch->error) {
+			self->finishJoin(kIOReturnError);
+			self->disconnectJoin();
+			IOLockLock(self->fJoinLock);
+			self->fJoinOperation = JoinLeave;
+			IOLockUnlock(self->fJoinLock);
+			self->scheduleJoin(0, batch->serial);
+			return kIOReturnSuccess;
+		}
+		if (!batch->status) {
+			self->scheduleJoin(250, batch->serial);
+			return kIOReturnSuccess;
+		}
+		const auto &status = *batch->status;
+		bool samePeer = status.station.state == 4 &&
+		    !memcmp(status.station.bssid, self->fJoinBSSID, 6);
+		if (samePeer) {
+			// Cache before AssocComplete/LinkStatus: airportd synchronously
+			// queries these, just as it does in the reference native fronts.
+			self->fJoinStation = status.station;
+			QwzCurrentLink::channel(status, self->fJoinChannel);
+			self->fJoinExtendedValid = QwzExtendedBss::encode(status,
+			    self->fJoinExtendedBss, sizeof(self->fJoinExtendedBss));
+			self->fCtl->setProperty("QwzAirportExtendedBssReady", self->fJoinExtendedValid);
+			QwzScan::Message message;
+			size_t size = QwzScan::encode(status.bss, message);
+			if (size) {
+				bzero(self->fJoinBssInfo, sizeof(self->fJoinBssInfo));
+				memcpy(self->fJoinBssInfo, &message, size);
+			}
+			if (status.beacon_length >= 36 && status.beacon_length <= 2048) {
+				bzero(self->fJoinBeaconInfo, sizeof(self->fJoinBeaconInfo));
+				memcpy(self->fJoinBeaconInfo, &status.beacon_length, 4);
+				memcpy(self->fJoinBeaconInfo + 4, status.beacon, status.beacon_length);
+				self->fJoinBssValid = size != 0;
+			}
+			if (!self->fJoinAssociated) {
+				self->fJoinAssociated = true;
+				AirportWCL::AssociationEvent event = {};
+				memcpy(event.bssid, self->fJoinBSSID, 6);
+				self->fCtl->postMessage(self, AirportWCL::AssocComplete, &event, sizeof(event), true);
+				// WCL can synchronously abort/replace the join from a notification.
+				IOLockLock(self->fJoinLock);
+				bool current = !self->fJoinStopping && self->fJoinSerial == batch->serial;
+				IOLockUnlock(self->fJoinLock);
+				if (!current || !self->fJoinPending) return kIOReturnSuccess;
+			}
+		}
+		if (!self->fJoined && self->fJoinPending && self->fJoinBssValid && self->fJoinExtendedValid &&
+		    QwzJoin::connected(status, self->fJoinBSSID)) {
+			self->fJoined = true;
+			self->fCtl->nativeLink(true, status.station.rate_bps);
+			AirportWCL::LinkStatusEvent link = {};
+			memcpy(link.bssid, self->fJoinBSSID, 6); link.up = 1; link.reason = 255;
+			self->fCtl->postMessage(self, AirportWCL::LinkStatus, &link, sizeof(link), true);
+			if (!self->fJoined || !self->fJoinPending) return kIOReturnSuccess;
+			AirportWCL::FirstBeaconEvent beacon = {};
+			memcpy(beacon.peer.bssid, self->fJoinBSSID, 6);
+			self->fCtl->postMessage(self, AirportWCL::FirstBeacon, &beacon, sizeof(beacon), true);
+			if (!self->fJoined || !self->fJoinPending) return kIOReturnSuccess;
+			self->finishJoin(kIOReturnSuccess);
+		}
+		if (self->fJoined && (!samePeer || !status.authorized)) {
+			self->disconnectJoin();
+			IOLockLock(self->fJoinLock);
+			self->fJoinOperation = JoinIdle;
+			IOLockUnlock(self->fJoinLock);
+			return kIOReturnSuccess;
+		}
+		if (self->fJoined) {
+			// Same Tahoe WCL snapshot as AirportMtkWlan's beacon handler.
+			// RX wakes this worker after each eight beacons. The periodic
+			// status poll cannot create updates from a stalled RX counter.
+			uint32_t delta = self->fJoinBeacons.observe(status, self->fJoinBSSID);
+			if (delta) {
+				int rssi = status.station.rssi_dbm;
+				int quality = rssi >= -70 ? 100 : (rssi >= -85 ? 50 : 20);
+				if (quality != self->fReportedLqm) {
+					self->setLQM(static_cast<unsigned long long>(quality));
+					self->fReportedLqm = quality;
+				}
+				self->fCtl->setProperty("QwzAirportBeaconSequence", status.beacon_sequence, 32);
+				self->fCtl->setProperty("QwzAirportLqmUpdates", ++self->fLqmUpdates, 32);
+#if __IO80211_TARGET == __MAC_15_2
+				AirportWCL::SequoiaLqmUpdate update = {};
+				update.rssiValid = 1;
+				update.rssi = rssi;
+#else
+				AirportWCL::LqmBeaconUpdate update;
+				AirportWCL::makeBeaconUpdate(delta, update);
+#endif
+				self->fCtl->postMessage(self, AirportWCL::LqmUpdate, &update, sizeof(update), true);
+				// WCL may synchronously leave from a notification callback.
+				if (!self->fJoined) return kIOReturnSuccess;
+			}
+		}
+		// RX-triggered polls must not shorten the references' 30-second join timeout.
+		if (self->fJoinPending && mach_absolute_time() >= self->fJoinDeadline) {
+			self->finishJoin(kIOReturnTimeout);
+			self->disconnectJoin();
+			IOLockLock(self->fJoinLock);
+			self->fJoinOperation = JoinLeave;
+			IOLockUnlock(self->fJoinLock);
+			self->scheduleJoin(0, batch->serial);
+		} else self->scheduleJoin(self->fJoined ? 1000 : 250, batch->serial);
+		return kIOReturnSuccess;
+	}
+	if (operation == 2 || operation == 3) {
+		self->fCtl->setProperty("QwzAirportLastLeaveOperation", operation, 32);
+		self->fCtl->setProperty("QwzAirportLastLeaveSerial", self->fJoinSerial, 32);
+		ALOG("native %s requested at join serial %u", operation == 2 ? "abort" : "leave", self->fJoinSerial);
+		self->finishJoin(kIOReturnAborted);
+		self->disconnectJoin();
+		IOLockLock(self->fJoinLock);
+		QwzJoin::wipe(&self->fJoinRequest, sizeof(self->fJoinRequest));
+		uint32_t serial = ++self->fJoinSerial;
+		self->fJoinOperation = JoinLeave;
+		IOLockUnlock(self->fJoinLock);
+		self->scheduleJoin(0, serial);
+		if (operation == 2)
+			self->fCtl->postMessage(self, AirportWCL::JoinAbortComplete, nullptr, 0, true);
+		return kIOReturnSuccess;
+	}
+	if (operation != 1 || !a2) return kIOReturnBadArgument;
+	AirportWCL::JoinRequest wire = {};
+	qwzmac_native_join request = {};
+	bool decoded = AirportWCL::decodeJoin(a2, 0x2cc, wire);
+	bool supported = decoded && QwzJoin::translate(wire, request);
+	// Expose only authentication metadata, never key/PMK bytes.
+	if (decoded) {
+		self->fCtl->setProperty("QwzAirportJoinLowerAuth", wire.lowerAuth, 32);
+		self->fCtl->setProperty("QwzAirportJoinUpperAuth", wire.upperAuth, 32);
+		self->fCtl->setProperty("QwzAirportJoinKeyCipher", wire.keyCipher, 32);
+		self->fCtl->setProperty("QwzAirportJoinKeyLength", wire.keyLength, 32);
+        self->fCtl->setProperty("QwzAirportJoinRsnLength", wire.rsnLength, 32);
+        self->fCtl->setProperty("QwzAirportJoinBSSID", wire.bssid, 6);
+        self->fCtl->setProperty("QwzAirportJoinChannelSpec", wire.channelSpec, 32);
+        if ((wire.channelSpec & 0xc000)==0x4000) {
+            // Keep the last 6 GHz request even if macOS falls back to 5 GHz.
+            self->fCtl->setProperty("QwzAirport6GHzJoinLowerAuth", wire.lowerAuth, 32);
+            self->fCtl->setProperty("QwzAirport6GHzJoinUpperAuth", wire.upperAuth, 32);
+            self->fCtl->setProperty("QwzAirport6GHzJoinKeyCipher", wire.keyCipher, 32);
+            self->fCtl->setProperty("QwzAirport6GHzJoinKeyLength", wire.keyLength, 32);
+            self->fCtl->setProperty("QwzAirport6GHzJoinChannelSpec", wire.channelSpec, 32);
+            QwzSaeJoin::Request sae = {};
+            bool preflight = QwzSaeJoin::translate(wire, sae);
+            ALOG("6GHz native join lower=%u upper=0x%x cipher=%u keyLength=%u chanspec=0x%x preflight=%u",
+                wire.lowerAuth, wire.upperAuth, wire.keyCipher, wire.keyLength, wire.channelSpec, preflight);
+            self->fCtl->setProperty("QwzAirportSaeRequestValid", preflight);
+            self->fCtl->setProperty("QwzAirport6GHzJoinStatus", preflight ?
+                "SAE profile valid; requires ready auth service and permitted HE channel/width" :
+                "SAE requires an explicit PWD/CCMP/PMF profile");
+            if (preflight) {
+                request={};request.secured=2;request.ssid_len=sae.ssidLength;
+                memcpy(request.ssid,sae.ssid,sae.ssidLength);memcpy(request.bssid,sae.bssid,6);
+                unsigned ch=sae.channelSpec&255;
+                request.frequency_mhz=ch==2 ? 5935 : 5950+ch*5;
+                request.password_len=sae.passwordLength;
+                memcpy(request.password,sae.password,sae.passwordLength);supported=true;
+            }
+            QwzJoin::wipe(&sae, sizeof(sae));
+        }
+	}
+	QwzJoin::wipe(&wire, sizeof(wire));
+	self->fCtl->setProperty("QwzAirportJoinDecoded", decoded);
+	self->fCtl->setProperty("QwzAirportJoinSupported", supported);
+	if (!supported) { QwzJoin::wipe(&request, sizeof(request)); return decoded ? kIOReturnUnsupported : kIOReturnBadArgument; }
+	if (!self->fCtl->radioOn() || self->fJoinPending) {
+		QwzJoin::wipe(&request, sizeof(request)); return kIOReturnBusy;
+	}
+	IOLockLock(self->fJoinLock);
+	bool busy = self->fJoinStopping || self->fJoinOperation == JoinLeave || self->fMacError;
+	IOLockUnlock(self->fJoinLock);
+	if (busy) { QwzJoin::wipe(&request, sizeof(request)); return kIOReturnBusy; }
+	self->finishScan(kIOReturnAborted);
+	self->disconnectJoin();
+	IOLockLock(self->fJoinLock);
+	self->fJoinRequest = request;
+	self->fJoinPending = true;
+	self->fJoinOperation = request.secured == 2 && self->fMacScanRequired ?
+	    JoinRescan : JoinApply;
+	self->fJoinScanTicket = 0;
+	clock_interval_to_deadline(30, kSecondScale, &self->fJoinDeadline);
+	memcpy(self->fJoinBSSID, request.bssid, 6);
+	uint32_t serial = ++self->fJoinSerial;
+	IOLockUnlock(self->fJoinLock);
+	QwzJoin::wipe(&request, sizeof(request));
+	self->fCtl->setProperty("QwzAirportJoinRequested", serial, 32);
+	self->scheduleJoin(0, serial);
+	return kIOReturnSuccess;
+}
+
+void QwzAirportInterface::beaconReceived()
+{
+	IOLockLock(fJoinLock);
+	if (!fJoinStopping && fJoinOperation == JoinPoll && !fMacPending && !fMacApplying)
+		nfa_airport_call_enter(fJoinTc);
+	IOLockUnlock(fJoinLock);
+}
+
+void QwzAirportInterface::scheduleJoin(unsigned milliseconds, uint32_t serial)
+{
+	IOLockLock(fJoinLock);
+	if (!fJoinStopping && fJoinSerial == serial && fJoinOperation != JoinIdle) {
+		if (!milliseconds) nfa_airport_call_enter(fJoinTc);
+		else {
+			uint64_t deadline;
+			clock_interval_to_deadline(milliseconds, kMillisecondScale, &deadline);
+			nfa_airport_call_enter_delayed(fJoinTc, deadline);
+		}
+	}
+	IOLockUnlock(fJoinLock);
+}
+bool QwzAirportInterface::macBusy()
+{
+	IOLockLock(fJoinLock);
+	bool busy = fMacPending || fMacApplying || fJoinStopping;
+	IOLockUnlock(fJoinLock);
+	return busy;
+}
+bool QwzAirportInterface::macPendingAddress(const uint8_t mac[6])
+{
+	IOLockLock(fJoinLock);
+	bool same = !fJoinStopping && (fMacPending || fMacApplying) &&
+	    !memcmp(mac, fMacAddress, 6);
+	IOLockUnlock(fJoinLock);
+	return same;
+}
+void QwzAirportInterface::queueMacAddress(const uint8_t mac[6])
+{
+	IOLockLock(fJoinLock);
+	if (!fJoinStopping) {
+		++fJoinSerial;
+		fJoinOperation = JoinIdle;
+		QwzJoin::wipe(&fJoinRequest, sizeof(fJoinRequest));
+		memcpy(fMacAddress, mac, 6);
+		fMacPending = true;
+		fMacError = 0;
+	}
+	IOLockUnlock(fJoinLock);
+	/* WCL notifications can synchronously reenter. Publish the pending
+	 * identity first so a new join survives and a different MAC is busy. */
+	finishScan(kIOReturnAborted);
+	finishJoin(kIOReturnAborted);
+	disconnectJoin();
+	IOLockLock(fJoinLock);
+	if (!fJoinStopping && fMacPending) nfa_airport_call_enter(fJoinTc);
+	IOLockUnlock(fJoinLock);
+}
+void QwzAirportInterface::joinTc(thread_call_param_t p0, thread_call_param_t)
+{
+	auto self = static_cast<QwzAirportInterface *>(p0);
+	IOLockLock(self->fJoinLock);
+	if (!self->fJoinStopping && self->fMacPending) {
+		uint8_t mac[6], previous[6];
+		memcpy(mac, self->fMacAddress, 6);
+		self->fCtl->macAddress(previous);
+		self->fMacPending = false;
+		self->fMacApplying = true;
+		IOLockUnlock(self->fJoinLock);
+		const auto driver = self->fCtl->driver();
+		int error = driver->set_mac(driver->dev, mac);
+		if (!error && self->fCtl->gate()->runAction(joinCommand, self,
+		    (void *)16, mac) != kIOReturnSuccess) {
+			int rollback = driver->set_mac(driver->dev, previous);
+			ALOG("MAC publication failed; firmware rollback errno=%d", rollback);
+			error = EIO;
+		}
+		self->fCtl->gate()->runAction(joinCommand, self, (void *)8, &error);
+		return;
+	}
+	if (self->fJoinStopping || self->fJoinOperation == JoinIdle) {
+		IOLockUnlock(self->fJoinLock); return;
+	}
+	JoinBatch batch = {self->fJoinSerial, self->fJoinOperation, 0, nullptr, self->fJoinScanTicket};
+	qwzmac_native_join request = self->fJoinRequest;
+	if (batch.operation != JoinRescan)
+		QwzJoin::wipe(&self->fJoinRequest, sizeof(self->fJoinRequest));
+	if (batch.operation == JoinApply) self->fJoinOperation = JoinPoll;
+	IOLockUnlock(self->fJoinLock);
+	const auto driver = self->fCtl->driver();
+	if (batch.operation == JoinRescan) {
+		if (!batch.scanTicket) {
+			qwzmac_scan_request scan = {};
+			scan.restricted = 1;
+			unsigned channel = request.frequency_mhz == 5935 ? 2 :
+			    (request.frequency_mhz - 5950) / 5;
+			if (request.frequency_mhz != 5935 &&
+			    (request.frequency_mhz < 5955 || request.frequency_mhz > 7115 ||
+			    (request.frequency_mhz - 5950) % 5)) batch.error = EINVAL;
+			else {
+				scan.channels6[channel / 8] = static_cast<uint8_t>(1U << (channel % 8));
+				batch.error = driver->scan_start(driver->dev, &scan, &batch.scanTicket);
+			}
+		} else {
+			batch.error = driver->scan_poll(driver->dev, batch.scanTicket);
+			if (!batch.error) batch.scanTicket = 0;
+		}
+	} else if (batch.operation == JoinApply) batch.error = driver->join(driver->dev, &request);
+	else if (batch.operation == JoinLeave) batch.error = driver->leave(driver->dev);
+	else {
+		batch.status = static_cast<qwzmac_native_status *>(IOMalloc(sizeof(*batch.status)));
+		batch.error = batch.status ? driver->join_status(driver->dev, batch.status) : ENOMEM;
+	}
+	QwzJoin::wipe(&request, sizeof(request));
+	self->fCtl->gate()->runAction(joinCommand, self, (void *)4, &batch);
+	if (batch.status) IOFree(batch.status, sizeof(*batch.status));
+}
+void QwzAirportInterface::stopJoins()
+{
+	if (!fJoinLock) return;
+	IOLockLock(fJoinLock);
+	fJoinStopping = true;
+	++fJoinSerial;
+	QwzJoin::wipe(&fJoinRequest, sizeof(fJoinRequest));
+	IOLockUnlock(fJoinLock);
+	if (fJoinTc) {
+		qwz_airport_call_stop(fJoinTc);
+		nfa_airport_call_free(fJoinTc); fJoinTc = nullptr;
+	}
+}

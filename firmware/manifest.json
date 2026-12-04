@@ -1,0 +1,131 @@
+{
+  "origin": "https://gitlab.com/kernel-firmware/linux-firmware",
+  "revision": "c822cbbb14ce5b8ee1f27346220640ac350bbf34",
+  "upstream_tag": "20260309",
+  "files": [
+    {
+      "path": "LICENSE.QualcommAtheros_ath10k",
+      "bytes": 2713,
+      "git_blob_sha1": "c68935c11adf858abd0de3bbf7a2f53d0be33699",
+      "sha256": "337a55102138d7baa143ee4a4c6c91693e0113fece35d380b2a12109e8c23b3f",
+      "url": "https://gitlab.com/api/v4/projects/kernel-firmware%2Flinux-firmware/repository/files/LICENSE.QualcommAtheros_ath10k?ref=c822cbbb14ce5b8ee1f27346220640ac350bbf34"
+    },
+    {
+      "path": "WHENCE",
+      "bytes": 421898,
+      "git_blob_sha1": "b025332b5d24fbb73a4dcaead8a4d1bbbcc49bdd",
+      "sha256": "b763b1df1341d86664e8e881f5214333d5f904c31e8cc58bb5302774f0369630",
+      "url": "https://gitlab.com/api/v4/projects/kernel-firmware%2Flinux-firmware/repository/files/WHENCE?ref=c822cbbb14ce5b8ee1f27346220640ac350bbf34"
+    },
+    {
+      "path": "ath11k/WCN6855/hw2.0/Notice.txt",
+      "bytes": 152394,
+      "git_blob_sha1": "edf86d4a7b5ddb42077edb8426a9ed2eb9a2c821",
+      "sha256": "770720d03de70ff503c6d9bb6f6932fc7833d078647fe8352c6d5d49d44bbc5f",
+      "url": "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/c822cbbb14ce5b8ee1f27346220640ac350bbf34/ath11k/WCN6855/hw2.0/Notice.txt"
+    },
+    {
+      "path": "ath11k/WCN6855/hw2.0/amss.bin",
+      "bytes": 4988928,
+      "git_blob_sha1": "1576410ec76394d37037f8309692b4d664ce94c1",
+      "sha256": "e12b23ddc4b8d2d2a10a651a5d6fdcd00f60fcae884d2cf5dad17627211fcdfd",
+      "url": "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/c822cbbb14ce5b8ee1f27346220640ac350bbf34/ath11k/WCN6855/hw2.0/amss.bin"
+    },
+    {
+      "path": "ath11k/WCN6855/hw2.0/board-2.bin",
+      "bytes": 7237392,
+      "git_blob_sha1": "a896e6df58b6c280a975419645392eaa2bb27fff",
+      "sha256": "9287fa8d14d915892666b03e9403135875d08371fd1438d2c6d9fe96ae71cf68",
+      "url": "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/c822cbbb14ce5b8ee1f27346220640ac350bbf34/ath11k/WCN6855/hw2.0/board-2.bin"
+    },
+    {
+      "path": "ath11k/WCN6855/hw2.0/m3.bin",
+      "bytes": 266684,
+      "git_blob_sha1": "a5000154d6b329822a8fc100f569e47b6d87f63c",
+      "sha256": "0c590881870d0e6e98fc7d393ce05690e09287933b1b535e935bf5d98b77713f",
+      "url": "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/c822cbbb14ce5b8ee1f27346220640ac350bbf34/ath11k/WCN6855/hw2.0/m3.bin"
+    },
+    {
+      "path": "ath11k/WCN6855/hw2.0/nfa765/Notice.txt",
+      "bytes": 152394,
+      "git_blob_sha1": "edf86d4a7b5ddb42077edb8426a9ed2eb9a2c821",
+      "sha256": "770720d03de70ff503c6d9bb6f6932fc7833d078647fe8352c6d5d49d44bbc5f",
+      "url": "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/c822cbbb14ce5b8ee1f27346220640ac350bbf34/ath11k/WCN6855/hw2.0/nfa765/Notice.txt"
+    },
+    {
+      "path": "ath11k/WCN6855/hw2.0/nfa765/amss.bin",
+      "bytes": 5005312,
+      "git_blob_sha1": "f15279166264d06359db25584b8205f2cabbbee0",
+      "sha256": "cac34489268cbb4735c445160c98583e5d741fd00c440331b9e0663bc2eafec4",
+      "url": "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/c822cbbb14ce5b8ee1f27346220640ac350bbf34/ath11k/WCN6855/hw2.0/nfa765/amss.bin"
+    },
+    {
+      "path": "ath11k/WCN6855/hw2.0/nfa765/m3.bin",
+      "bytes": 266684,
+      "git_blob_sha1": "a259e845e6f774f4159918181f9e0ccb6fcb7105",
+      "sha256": "9be43a8d9dc9454a629d65368df7ccd532d8768a0ac1fd935f57bcd37cbefecd",
+      "url": "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/c822cbbb14ce5b8ee1f27346220640ac350bbf34/ath11k/WCN6855/hw2.0/nfa765/m3.bin"
+    },
+    {
+      "path": "ath11k/WCN6855/hw2.0/regdb.bin",
+      "bytes": 24310,
+      "git_blob_sha1": "d4ab6ef96c08fe1184380996eb8d766590875ecd",
+      "sha256": "e1b774b1feda4cab01f5a26089124059539fc31544ac34129dce45c8ff26d645",
+      "url": "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/c822cbbb14ce5b8ee1f27346220640ac350bbf34/ath11k/WCN6855/hw2.0/regdb.bin"
+    },
+    {
+      "path": "ath11k/WCN6855/hw2.1/amss.bin",
+      "bytes": 4988928,
+      "git_blob_sha1": "1576410ec76394d37037f8309692b4d664ce94c1",
+      "sha256": "e12b23ddc4b8d2d2a10a651a5d6fdcd00f60fcae884d2cf5dad17627211fcdfd",
+      "url": "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/c822cbbb14ce5b8ee1f27346220640ac350bbf34/ath11k/WCN6855/hw2.0/amss.bin",
+      "alias_of": "ath11k/WCN6855/hw2.0/amss.bin",
+      "upstream_link_target": "../hw2.0/amss.bin"
+    },
+    {
+      "path": "ath11k/WCN6855/hw2.1/board-2.bin",
+      "bytes": 7237392,
+      "git_blob_sha1": "a896e6df58b6c280a975419645392eaa2bb27fff",
+      "sha256": "9287fa8d14d915892666b03e9403135875d08371fd1438d2c6d9fe96ae71cf68",
+      "url": "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/c822cbbb14ce5b8ee1f27346220640ac350bbf34/ath11k/WCN6855/hw2.0/board-2.bin",
+      "alias_of": "ath11k/WCN6855/hw2.0/board-2.bin",
+      "upstream_link_target": "../hw2.0/board-2.bin"
+    },
+    {
+      "path": "ath11k/WCN6855/hw2.1/m3.bin",
+      "bytes": 266684,
+      "git_blob_sha1": "a5000154d6b329822a8fc100f569e47b6d87f63c",
+      "sha256": "0c590881870d0e6e98fc7d393ce05690e09287933b1b535e935bf5d98b77713f",
+      "url": "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/c822cbbb14ce5b8ee1f27346220640ac350bbf34/ath11k/WCN6855/hw2.0/m3.bin",
+      "alias_of": "ath11k/WCN6855/hw2.0/m3.bin",
+      "upstream_link_target": "../hw2.0/m3.bin"
+    },
+    {
+      "path": "ath11k/WCN6855/hw2.1/nfa765/amss.bin",
+      "bytes": 5005312,
+      "git_blob_sha1": "f15279166264d06359db25584b8205f2cabbbee0",
+      "sha256": "cac34489268cbb4735c445160c98583e5d741fd00c440331b9e0663bc2eafec4",
+      "url": "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/c822cbbb14ce5b8ee1f27346220640ac350bbf34/ath11k/WCN6855/hw2.0/nfa765/amss.bin",
+      "alias_of": "ath11k/WCN6855/hw2.0/nfa765/amss.bin",
+      "upstream_link_target": "../../hw2.0/nfa765/amss.bin"
+    },
+    {
+      "path": "ath11k/WCN6855/hw2.1/nfa765/m3.bin",
+      "bytes": 266684,
+      "git_blob_sha1": "a259e845e6f774f4159918181f9e0ccb6fcb7105",
+      "sha256": "9be43a8d9dc9454a629d65368df7ccd532d8768a0ac1fd935f57bcd37cbefecd",
+      "url": "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/c822cbbb14ce5b8ee1f27346220640ac350bbf34/ath11k/WCN6855/hw2.0/nfa765/m3.bin",
+      "alias_of": "ath11k/WCN6855/hw2.0/nfa765/m3.bin",
+      "upstream_link_target": "../../hw2.0/nfa765/m3.bin"
+    },
+    {
+      "path": "ath11k/WCN6855/hw2.1/regdb.bin",
+      "bytes": 24310,
+      "git_blob_sha1": "d4ab6ef96c08fe1184380996eb8d766590875ecd",
+      "sha256": "e1b774b1feda4cab01f5a26089124059539fc31544ac34129dce45c8ff26d645",
+      "url": "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/c822cbbb14ce5b8ee1f27346220640ac350bbf34/ath11k/WCN6855/hw2.0/regdb.bin",
+      "alias_of": "ath11k/WCN6855/hw2.0/regdb.bin",
+      "upstream_link_target": "../hw2.0/regdb.bin"
+    }
+  ]
+}

@@ -1,0 +1,260 @@
+--- <workspace>/work/nfa765-sae071/Source/network/openbsd/sys/net80211/ieee80211_output.c	2026-11-06 19:44:23
++++ <workspace>/work/nfa765-sae072/Source/network/openbsd/sys/net80211/ieee80211_output.c	2026-11-07 07:23:30
+@@ -1677,10 +1677,11 @@
+ 		frm += IEEE80211_ADDR_LEN;
+ 	}
+ 	frm = ieee80211_add_ssid(frm, ni->ni_essid, ni->ni_esslen);
+-    if (!six) {
+-        frm=ieee80211_add_rates(frm,rs);
+-        if (rs->rs_nrates>IEEE80211_RATE_SIZE) frm=ieee80211_add_xrates(frm,rs);
+-    }
++    /* Linux mac80211 includes Supported Rates on 6 GHz too. HE-only
++     * excludes HT/VHT capability IEs, not the OFDM rate set used by the
++     * association exchange. qwx_6_join_start supplies the 11a OFDM set. */
++    frm=ieee80211_add_rates(frm,rs);
++    if (rs->rs_nrates>IEEE80211_RATE_SIZE) frm=ieee80211_add_xrates(frm,rs);
+ 	if ((ic->ic_flags & IEEE80211_F_RSNON) &&
+ 	    (ni->ni_rsnprotos & IEEE80211_PROTO_RSN))
+ 		frm = ieee80211_add_rsn(frm, ic, ni);
+--- <workspace>/work/nfa765-sae071/Source/network/openbsd/sys/net80211/ieee80211_input.c	2026-11-06 19:54:23
++++ <workspace>/work/nfa765-sae072/Source/network/openbsd/sys/net80211/ieee80211_input.c	2026-11-07 07:24:22
+@@ -2750,13 +2750,13 @@
+ 	if (ic->ic_opmode != IEEE80211_M_STA ||
+ 	    ic->ic_state != IEEE80211_S_ASSOC) {
+ 		ic->ic_stats.is_rx_mgtdiscard++;
+-		return;
++		{ if (six) printf("Nfa765Wifi: ASSOC6 parser reject line=%u state=%u bytes=%u\n",__LINE__,ic->ic_state,m->m_len); return; }
+ 	}
+ 
+ 	/* make sure all mandatory fixed fields are present */
+ 	if (m->m_len < sizeof(*wh) + 6) {
+ 		DPRINTF(("frame too short\n"));
+-		return;
++		{ if (six) printf("Nfa765Wifi: ASSOC6 parser reject line=%u state=%u bytes=%u\n",__LINE__,ic->ic_state,m->m_len); return; }
+ 	}
+ 	wh = mtod(m, struct ieee80211_frame *);
+ 	frm = (const u_int8_t *)&wh[1];
+@@ -2765,6 +2765,7 @@
+ 	capinfo = LE_READ_2(frm); frm += 2;
+ 	status =  LE_READ_2(frm); frm += 2;
+ 	if (status != IEEE80211_STATUS_SUCCESS) {
++        if (six) printf("Nfa765Wifi: ASSOC6 AP rejected status=%u\n",status);
+ 		if (ifp->if_flags & IFF_DEBUG)
+ 			printf("%s: %sassociation failed (status %d)"
+ 			    " for %s\n", ifp->if_xname,
+@@ -2773,16 +2774,18 @@
+ 		if (ni != ic->ic_bss)
+ 			ni->ni_fails++;
+ 		ic->ic_stats.is_rx_auth_fail++;
+-		return;
++		{ if (six) printf("Nfa765Wifi: ASSOC6 parser reject line=%u state=%u bytes=%u\n",__LINE__,ic->ic_state,m->m_len); return; }
+ 	}
+ 	associd = LE_READ_2(frm); frm += 2;
++    if (six) printf("Nfa765Wifi: ASSOC6 parser status=%u aid=%u cap=0x%x\n",
++        status,associd&0x3fff,capinfo);
+ 
+ 	rates = xrates = edcaie = wmmie = htcaps = htop = NULL;
+ 	vhtcaps = vhtop = hecaps = heop = NULL;
+ 	while (frm + 2 <= efrm) {
+ 		if (frm + 2 + frm[1] > efrm) {
+ 			ic->ic_stats.is_rx_elem_toosmall++;
+-            if (six) return;
++            if (six) { if (six) printf("Nfa765Wifi: ASSOC6 parser reject line=%u state=%u bytes=%u\n",__LINE__,ic->ic_state,m->m_len); return; }
+ 			break;
+ 		}
+ 		switch (frm[0]) {
+@@ -2814,15 +2817,15 @@
+ 			}
+ 			switch (frm[2]) {
+             case 59:
+-                if (cap6 || frm[1]!=3) return;
++                if (cap6 || frm[1]!=3) { if (six) printf("Nfa765Wifi: ASSOC6 parser reject line=%u state=%u bytes=%u\n",__LINE__,ic->ic_state,m->m_len); return; }
+                 cap6=frm;
+                 break;
+ 			case IEEE80211_ELEMID_EXT_HECAPS:
+-                if (six && hecaps) return;
++                if (six && hecaps) { if (six) printf("Nfa765Wifi: ASSOC6 parser reject line=%u state=%u bytes=%u\n",__LINE__,ic->ic_state,m->m_len); return; }
+ 				hecaps = frm;
+ 				break;
+ 			case IEEE80211_ELEMID_EXT_HEOP:
+-                if (six && heop) return;
++                if (six && heop) { if (six) printf("Nfa765Wifi: ASSOC6 parser reject line=%u state=%u bytes=%u\n",__LINE__,ic->ic_state,m->m_len); return; }
+ 				heop = frm;
+ 				break;
+ 			}
+@@ -2840,14 +2843,18 @@
+ 		}
+ 		frm += 2 + frm[1];
+ 	}
+-    if (six && frm!=efrm) return;
++    if (six) printf("Nfa765Wifi: ASSOC6 IEs rates=%u hecap=%u heop=%u cap6=%u ht=%u vht=%u pmf=%u\n",
++        rates!=NULL,hecaps!=NULL,heop!=NULL,cap6!=NULL,
++        htcaps!=NULL || htop!=NULL,vhtcaps!=NULL || vhtop!=NULL,
++        !!(ni->ni_flags&IEEE80211_NODE_MFP));
++    if (six && frm!=efrm) { if (six) printf("Nfa765Wifi: ASSOC6 parser reject line=%u state=%u bytes=%u\n",__LINE__,ic->ic_state,m->m_len); return; }
+ 	if (wmmie != NULL &&
+ 	    ieee80211_parse_wmm_qosinfo(wmmie, &wmm_qosinfo) == 0)
+ 		has_wmm_qosinfo = 1;
+ 	/* supported rates element is mandatory */
+ 	if (!six && (rates == NULL || rates[1] > IEEE80211_RATE_MAXSIZE)) {
+ 		DPRINTF(("invalid supported rates element\n"));
+-		return;
++		{ if (six) printf("Nfa765Wifi: ASSOC6 parser reject line=%u state=%u bytes=%u\n",__LINE__,ic->ic_state,m->m_len); return; }
+ 	}
+     if (!six) {
+ 	rate = ieee80211_setup_rates(ic, ni, rates, xrates,
+@@ -2857,13 +2864,13 @@
+ 		DPRINTF(("rate mismatch for %s\n",
+ 		    ether_sprintf((u_int8_t *)wh->i_addr2)));
+ 		ic->ic_stats.is_rx_assoc_norate++;
+-		return;
++		{ if (six) printf("Nfa765Wifi: ASSOC6 parser reject line=%u state=%u bytes=%u\n",__LINE__,ic->ic_state,m->m_len); return; }
+ 	}
+     } else {
+         if (!hecaps || !heop || !cap6 || htcaps || htop || vhtcaps || vhtop ||
+-            !(ni->ni_flags&IEEE80211_NODE_MFP)) return;
++            !(ni->ni_flags&IEEE80211_NODE_MFP)) { if (six) printf("Nfa765Wifi: ASSOC6 parser reject line=%u state=%u bytes=%u\n",__LINE__,ic->ic_state,m->m_len); return; }
+         unsigned caps=LE_READ_2(cap6+3);
+-        if (((caps>>9)&3)==2 || ((caps>>6)&3)==3) return;
++        if (((caps>>9)&3)==2 || ((caps>>6)&3)==3) { if (six) printf("Nfa765Wifi: ASSOC6 parser reject line=%u state=%u bytes=%u\n",__LINE__,ic->ic_state,m->m_len); return; }
+         ni->ni_he_6ghz_capa=caps;
+     }
+ 	ni->ni_capinfo = capinfo;
+@@ -2897,11 +2904,11 @@
+ 	if (hecaps)
+ 		ieee80211_setup_hecaps(ni, hecaps + 3, hecaps[1] - 1);
+     if (heop && !ieee80211_setup_heop(ni,heop+3,heop[1]-1,0)) {
+-        if (six) return;
++        if (six) { if (six) printf("Nfa765Wifi: ASSOC6 parser reject line=%u state=%u bytes=%u\n",__LINE__,ic->ic_state,m->m_len); return; }
+         heop=NULL;
+     }
+ 	ieee80211_he_negotiate(ic, ni);
+-    if (six && !(ni->ni_flags&IEEE80211_NODE_HE)) return;
++    if (six && !(ni->ni_flags&IEEE80211_NODE_HE)) { if (six) printf("Nfa765Wifi: ASSOC6 parser reject line=%u state=%u bytes=%u\n",__LINE__,ic->ic_state,m->m_len); return; }
+ 
+ 	/* Hop into 11n/11ac/11ax modes after associating to a HT/VHT/HE AP. */
+ 	if (ni->ni_flags & IEEE80211_NODE_HE)
+@@ -2951,6 +2958,7 @@
+ 	} else if (ic->ic_flags & IEEE80211_F_WEPON)
+ 		ni->ni_flags |= IEEE80211_NODE_TXRXPROT;
+ 
++    if (six) printf("Nfa765Wifi: ASSOC6 parser accepted; requesting RUN aid=%u\n",associd&0x3fff);
+ 	ieee80211_new_state(ic, IEEE80211_S_RUN,
+ 	    IEEE80211_FC0_SUBTYPE_ASSOC_RESP);
+ }
+--- <workspace>/work/nfa765-sae071/Source/network/openbsd/sys/net80211/ieee80211_proto.c	2026-11-06 19:19:34
++++ <workspace>/work/nfa765-sae072/Source/network/openbsd/sys/net80211/ieee80211_proto.c	2026-11-07 07:24:22
+@@ -1334,10 +1334,14 @@
+ 				    ifp->if_xname, ieee80211_state_name[ostate],
+ 				    ieee80211_state_name[nstate]);
+ 			break;
+-		case IEEE80211_S_AUTH:
+-			IEEE80211_SEND_MGMT(ic, ni,
+-			    IEEE80211_FC0_SUBTYPE_ASSOC_REQ, 0);
++		case IEEE80211_S_AUTH: {
++            int assoc_error=IEEE80211_SEND_MGMT(ic, ni,
++                IEEE80211_FC0_SUBTYPE_ASSOC_REQ, 0);
++            if (ni->ni_chan && ni->ni_chan!=IEEE80211_CHAN_ANYC &&
++                IEEE80211_IS_CHAN_6GHZ(ni->ni_chan))
++                printf("Nfa765Wifi: ASSOC6 request queued errno=%d\n",assoc_error);
+ 			break;
++        }
+ 		case IEEE80211_S_RUN:
+ 			ieee80211_stop_ampdu_tx(ic, ni, mgt);
+ 			ieee80211_ba_del(ni);
+--- <workspace>/work/nfa765-sae071/Source/network/openbsd/sys/dev/ic/qwx.c	2026-11-07 00:28:57
++++ <workspace>/work/nfa765-sae072/Source/network/openbsd/sys/dev/ic/qwx.c	2026-11-07 07:27:15
+@@ -14077,6 +14077,21 @@
+ 		return;
+ 	}
+ 
++    /* Metadata only: no authentication payload, PMK or key material. */
++    if (qwzmac_6_number(rx_ev.chan_freq) && m->m_len>=24 &&
++        (mtod(m,const uint8_t *)[0]==IEEE80211_FC0_SUBTYPE_ASSOC_RESP ||
++         mtod(m,const uint8_t *)[0]==IEEE80211_FC0_SUBTYPE_REASSOC_RESP ||
++         mtod(m,const uint8_t *)[0]==IEEE80211_FC0_SUBTYPE_DEAUTH ||
++         mtod(m,const uint8_t *)[0]==IEEE80211_FC0_SUBTYPE_DISASSOC)) {
++        const uint8_t *f=mtod(m,const uint8_t *);
++        struct ieee80211_node *bss=ic->ic_bss;
++        printf("Nfa765Wifi: ASSOC6 RX subtype=0x%x freq=%u bytes=%u fw_status=0x%x state=%u bssid_match=%u receiver_match=%u code=%u\n",
++            f[0],rx_ev.chan_freq,m->m_len,rx_ev.status,ic->ic_state,
++            bss && !memcmp(f+16,bss->ni_bssid,6),
++            !memcmp(f+4,ic->ic_myaddr,6),
++            m->m_len>=30 && (f[0]==0x10 || f[0]==0x30) ? (f[26]|f[27]<<8) :
++            m->m_len>=26 ? (f[24]|f[25]<<8) : 65535);
++    }
+ 	memset(&rxi, 0, sizeof(rxi));
+ 
+ 	DNPRINTF(QWX_D_MGMT, "%s: event mgmt rx status %08x\n", __func__,
+@@ -14276,6 +14291,15 @@
+ 		return;
+ 	}
+ 
++    if (!tx_data->auth_generation && tx_data->ni &&
++        tx_data->ni->ni_chan && tx_data->ni->ni_chan!=IEEE80211_CHAN_ANYC &&
++        IEEE80211_IS_CHAN_6GHZ(tx_data->ni->ni_chan) && tx_data->m->m_len>=24) {
++        unsigned subtype=mtod(tx_data->m,const uint8_t *)[0];
++        if (subtype==IEEE80211_FC0_SUBTYPE_ASSOC_REQ ||
++            subtype==IEEE80211_FC0_SUBTYPE_REASSOC_REQ)
++            printf("Nfa765Wifi: ASSOC6 WMI completion id=%u status=%u ack_rssi=%u\n",
++                cookie,tx_compl_param->status,tx_compl_param->ack_rssi);
++    }
+     bus_dmamap_sync(sc->sc_dmat,tx_data->map,0,
+         tx_data->map->dm_mapsize,BUS_DMASYNC_POSTWRITE);
+ 	bus_dmamap_unload(sc->sc_dmat, tx_data->map);
+@@ -26720,6 +26744,12 @@
+         goto err_free_mgmt;
+ 	}
+     tx_data->mgmt_cookie=cookie;
++    if (!generation && ni->ni_chan && ni->ni_chan!=IEEE80211_CHAN_ANYC &&
++        IEEE80211_IS_CHAN_6GHZ(ni->ni_chan) &&
++        (subtype==IEEE80211_FC0_SUBTYPE_ASSOC_REQ ||
++         subtype==IEEE80211_FC0_SUBTYPE_REASSOC_REQ))
++        printf("Nfa765Wifi: ASSOC6 WMI submitted id=%u freq=%u bytes=%u sequence=%u\n",
++            cookie,ni->ni_chan->ic_freq,m->m_pkthdr.len,(mtod(m,const uint8_t *)[22]|mtod(m,const uint8_t *)[23]<<8)>>4);
+     if (generation) {
+         sc->auth_tx_ids[cookie]=1;
+         printf("Nfa765Wifi: SAE WMI submitted id=%u slot=%u generation=%llu ticket=%u\n",
+--- <workspace>/work/nfa765-sae071/Source/network/adapter/sixghz.c	2026-11-06 19:29:18
++++ <workspace>/work/nfa765-sae072/Source/network/adapter/sixghz.c	2026-11-07 07:23:30
+@@ -116,7 +116,7 @@
+     ni->ni_rsncaps=IEEE80211_RSNCAP_MFPC|IEEE80211_RSNCAP_MFPR;
+     ni->ni_flags=IEEE80211_NODE_QOS|IEEE80211_NODE_MFP;
+     ni->ni_port_valid=0;
+-    /* Internal OFDM basic-rate accounting, not an advertised Rates IE. */
++    /* Same eight OFDM rates as Linux's 6 GHz band; advertised in AssocReq. */
+     ni->ni_rates=ic->ic_sup_rates[IEEE80211_MODE_11A];ni->ni_txrate=0;
+     if (ieee80211_save_ie(p.rsn,&ni->ni_rsnie)) return ENOMEM;
+     ieee80211_setup_hecaps(ni,p.hecap+3,p.hecap[1]-1);
+--- <workspace>/work/nfa765-sae071/Source/network/tests/assoc6_test.c	2026-11-06 19:49:02
++++ <workspace>/work/nfa765-sae072/Source/network/tests/assoc6_test.c	2026-11-07 07:23:30
+@@ -22,9 +22,11 @@
+     ni->ni_rsncaps=IEEE80211_RSNCAP_MFPC|IEEE80211_RSNCAP_MFPR;
+     ni->ni_flags=IEEE80211_NODE_QOS|IEEE80211_NODE_MFP|IEEE80211_NODE_PMKID;
+     memset(ni->ni_pmkid,0x5a,sizeof(ni->ni_pmkid));
+-    ni->ni_rates.rs_nrates=12;memset(ni->ni_rates.rs_rates,12,12);
++    const uint8_t ofdm[]={12,18,24,36,48,72,96,108};
++    ni->ni_rates.rs_nrates=sizeof(ofdm);memcpy(ni->ni_rates.rs_rates,ofdm,sizeof(ofdm));
+     for (unsigned legacy=0;legacy<2;++legacy) {
+         if (legacy) {
++            ni->ni_rates.rs_nrates=12;memset(ni->ni_rates.rs_rates,12,12);
+             ni->ni_chan=&ic->ic_channels[36];ni->ni_chan->ic_flags=IEEE80211_CHAN_A|IEEE80211_CHAN_HT;
+             ni->ni_chan->ic_xflags=IEEE80211_CHANX_HE|IEEE80211_CHANX_80MHZ;
+             ni->ni_rsnakms=IEEE80211_AKM_PSK;ni->ni_flags&=~IEEE80211_NODE_PMKID;
+@@ -41,6 +43,7 @@
+                 CHECK(end-p>=2);if(end-p<2)break;
+                 unsigned id=p[0],n=p[1];CHECK(end-p>=n+2);if(end-p<n+2)break;
+                 ++count[id];
++                if(!legacy && id==1) {CHECK(n==sizeof(ofdm));CHECK(n==sizeof(ofdm) && !memcmp(p+2,ofdm,sizeof(ofdm)));}
+                 if(id==48) {CHECK(n>=20);CHECK(p[19]==(legacy?2:8));
+                     if(!legacy) {CHECK((LE_READ_2(p+20)&0xc0)==0xc0);CHECK(LE_READ_2(p+22)==1);CHECK(p[24]==0x5a);} }
+                 if(id==255 && n && p[2]==35) {++he;
+@@ -50,7 +53,7 @@
+                 p+=n+2;
+             }
+             CHECK(p==end);CHECK(count[0]==1 && count[48]==1 && he==1);
+-            if(!legacy) {CHECK(!count[1] && !count[50] && !count[45] && !count[191]);CHECK(cap6==1 && count[244]==1);}
++            if(!legacy) {CHECK(count[1]==1 && !count[50] && !count[45] && !count[191]);CHECK(cap6==1 && count[244]==1);}
+             else {CHECK(count[1]==1 && count[50]==1 && count[45]==1);CHECK(!cap6 && !count[244]);}
+             m_freem(m);
+         }

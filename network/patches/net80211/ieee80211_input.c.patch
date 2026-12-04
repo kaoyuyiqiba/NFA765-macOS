@@ -1,0 +1,43 @@
+diff --git a/sys/net80211/ieee80211_input.c b/sys/net80211/ieee80211_input.c
+--- a/sys/net80211/ieee80211_input.c
++++ b/sys/net80211/ieee80211_input.c
+@@ -2092,6 +2092,14 @@ ieee80211_recv_probe_resp(struct ieee80211com *ic, struct mbuf *m,
+ 		memcpy(ni->ni_essid, &ssid[2], ssid[1]);
+ 	}
+ 	IEEE80211_ADDR_COPY(ni->ni_bssid, wh->i_addr3);
++#ifdef QWZMAC
++	/* QWZMAC: do not refresh WCL from old cached nodes. Tag only actual
++	 * beacons/probe responses received during the native hardware cycle.
++	 * Restart the RSSI maximum on its first frame, not across all scans. */
++	if (qwzmac_scan_observe(&ni->ni_qwzmac_scan_seen,
++	    ic->ic_if.if_qwzmac_scan_active))
++		ni->ni_rssi = rxi->rxi_rssi;
++#endif
+ 	if (ic->ic_state == IEEE80211_S_SCAN &&
+ 	    IEEE80211_IS_CHAN_5GHZ(ni->ni_chan)) {
+ 		/*
+@@ -2113,6 +2121,24 @@ ieee80211_recv_probe_resp(struct ieee80211com *ic, struct mbuf *m,
+ 	ni->ni_erp = erp;
+ 	/* NB: must be after ni_chan is setup */
+ 	ieee80211_setup_rates(ic, ni, rates, xrates, IEEE80211_F_DOSORT);
++#ifdef QWZMAC
++	/* QWZMAC: WCL FirstBeacon/BEACON_INFO must describe a real associated
++	 * beacon, not a probe response or the candidate's pre-join cache. */
++	if (!isprobe && ic->ic_state == IEEE80211_S_RUN && ic->ic_bss != NULL &&
++	    IEEE80211_ADDR_EQ(wh->i_addr3, ic->ic_bss->ni_bssid) &&
++	    m->m_pkthdr.len >= 36 &&
++	    m->m_pkthdr.len <= sizeof(ic->ic_if.if_qwzmac_beacon)) {
++		ic->ic_if.if_qwzmac_beacon_length = m->m_pkthdr.len;
++		m_copydata(m, 0, m->m_pkthdr.len, ic->ic_if.if_qwzmac_beacon);
++		ic->ic_if.if_qwzmac_beacon_sequence++;
++		/* QWZMAC: like AirportItlwm/AirportMtkWlan, notify after eight
++		 * real associated beacons. The hook only queues work: WCL is never
++		 * called while net80211's spl lock is held. */
++		if ((ic->ic_if.if_qwzmac_beacon_sequence % 8) == 0 &&
++		    ic->ic_if.if_qwzmac_beacon_event != NULL)
++			ic->ic_if.if_qwzmac_beacon_event(&ic->ic_if);
++	}
++#endif
+ #ifndef IEEE80211_STA_ONLY
+ 	if (ic->ic_opmode == IEEE80211_M_IBSS && is_new && isprobe) {
+ 		/*

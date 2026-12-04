@@ -1,0 +1,410 @@
+--- <workspace>/work/nfa765-sae072/Source/network/openbsd/sys/net80211/ieee80211_output.c	2026-11-07 07:23:30
++++ <workspace>/work/nfa765-sae073/Source/network/openbsd/sys/net80211/ieee80211_output.c	2026-11-07 07:45:04
+@@ -1607,6 +1607,16 @@
+     frm+=IEEE80211_HE_PHY_CAPS_LEN;
+     LE_WRITE_2(frm,ic->ic_he_rxmcs_80);frm+=2;
+     LE_WRITE_2(frm,ic->ic_he_txmcs_80);frm+=2;
++    return frm;
++}
++
++u_int8_t *
++ieee80211_add_sae_rsnxe(u_int8_t *frm, const struct ieee80211_node *ni)
++{
++    if (ni->ni_rsnakms==IEEE80211_AKM_SAE && ni->ni_chan &&
++        ni->ni_chan!=IEEE80211_CHAN_ANYC && IEEE80211_IS_CHAN_6GHZ(ni->ni_chan)) {
++        *frm++=244; *frm++=1; *frm++=0x20; /* SAE H2E, 1-byte capability */
++    }
+     return frm;
+ }
+ 
+@@ -1702,7 +1712,7 @@
+     if (six) {
+         *frm++=255;*frm++=3;*frm++=59;
+         LE_WRITE_2(frm,ic->ic_he_6ghz_capa);frm+=2;
+-        *frm++=244;*frm++=1;*frm++=0x20; /* SAE H2E in RSNXE */
++        frm=ieee80211_add_sae_rsnxe(frm,ni);
+     }
+ 
+ 	m->m_pkthdr.len = m->m_len = frm - mtod(m, u_int8_t *);
+--- <workspace>/work/nfa765-sae072/Source/network/openbsd/sys/net80211/ieee80211_priv.h	2026-11-04 00:49:38
++++ <workspace>/work/nfa765-sae073/Source/network/openbsd/sys/net80211/ieee80211_priv.h	2026-11-07 07:45:04
+@@ -53,6 +53,10 @@
+ 	 16 * 1 +	/* PMKID List (max 1) */			\
+ 	 4)		/* 11w: Group Integrity Cipher Suite */
+ 
++/* One encoder shared by AssocReq and EAPOL M2. SAE/H2E is currently
++ * implemented only for the explicit 6 GHz station path. */
++u_int8_t *ieee80211_add_sae_rsnxe(u_int8_t *, const struct ieee80211_node *);
++
+ #define IEEE80211_WPAIE_MAXLEN						\
+ 	(4 +		/* MICROSOFT_OUI */				\
+ 	 2 +		/* Version */					\
+--- <workspace>/work/nfa765-sae072/Source/network/openbsd/sys/net80211/ieee80211_pae_input.c	2026-11-06 17:44:38
++++ <workspace>/work/nfa765-sae073/Source/network/openbsd/sys/net80211/ieee80211_pae_input.c	2026-11-07 07:45:04
+@@ -123,6 +123,8 @@
+ 		goto done;
+ 
+ 	info = BE_READ_2(key->info);
++    if (ni->ni_rsnakms==IEEE80211_AKM_SAE)
++        printf("Nfa765Wifi: EAPOL SAE RX info=0x%x payload=%u bytes=%u supp_state=%u\n",info,paylen,totlen,ni->ni_rsn_supp_state);
+ 
+ 	/* SAE uses AKM-defined version 0; legacy AKMs retain versions 1..3. */
+ 	desc = info & EAPOL_KEY_VERSION_MASK;
+@@ -180,6 +182,8 @@
+ #endif
+ 	}
+  done:
++    if (ni->ni_rsnakms==IEEE80211_AKM_SAE)
++        printf("Nfa765Wifi: EAPOL SAE RX finished supp_state=%u port_valid=%u\n",ni->ni_rsn_supp_state,ni->ni_port_valid);
+ 	m_freem(m);
+ }
+ 
+@@ -191,6 +195,8 @@
+     struct ieee80211_eapol_key *key, struct ieee80211_node *ni)
+ {
+ 	struct ieee80211_ptk tptk;
++    if (ni->ni_rsnakms==IEEE80211_AKM_SAE)
++        printf("Nfa765Wifi: EAPOL SAE %s entered supp_state=%u\n",__func__,ni->ni_rsn_supp_state);
+ 	struct ieee80211_pmk *pmk;
+ 	const u_int8_t *frm, *efrm;
+ 	const u_int8_t *pmkid;
+@@ -198,7 +204,7 @@
+ #ifndef IEEE80211_STA_ONLY
+ 	if (ic->ic_opmode != IEEE80211_M_STA &&
+ 	    ic->ic_opmode != IEEE80211_M_IBSS)
+-		return;
++		{ if (ni->ni_rsnakms==IEEE80211_AKM_SAE) printf("Nfa765Wifi: EAPOL SAE reject function=%s line=%u supp_state=%u\n",__func__,__LINE__,ni->ni_rsn_supp_state); return; }
+ #endif
+ 	/* 
+ 	 * Message 1 is always expected while RSN is active since some
+@@ -206,13 +212,13 @@
+ 	 */
+ 	if (ni->ni_rsn_supp_state == RSNA_SUPP_INITIALIZE) {
+ 		DPRINTF(("unexpected in state: %d\n", ni->ni_rsn_supp_state));
+-		return;
++		{ if (ni->ni_rsnakms==IEEE80211_AKM_SAE) printf("Nfa765Wifi: EAPOL SAE reject function=%s line=%u supp_state=%u\n",__func__,__LINE__,ni->ni_rsn_supp_state); return; }
+ 	}
+ 	/* enforce monotonicity of key request replay counter */
+ 	if (ni->ni_replaycnt_ok &&
+ 	    BE_READ_8(key->replaycnt) <= ni->ni_replaycnt) {
+ 		ic->ic_stats.is_rx_eapol_replay++;
+-		return;
++		{ if (ni->ni_rsnakms==IEEE80211_AKM_SAE) printf("Nfa765Wifi: EAPOL SAE reject function=%s line=%u supp_state=%u\n",__func__,__LINE__,ni->ni_rsn_supp_state); return; }
+ 	}
+ 
+ 	/* parse key data field (may contain an encapsulated PMKID) */
+@@ -240,7 +246,7 @@
+ 	}
+ 	/* check that the PMKID KDE is valid (if present) */
+ 	if (pmkid != NULL && pmkid[1] != 4 + 16)
+-		return;
++		{ if (ni->ni_rsnakms==IEEE80211_AKM_SAE) printf("Nfa765Wifi: EAPOL SAE reject function=%s line=%u supp_state=%u\n",__func__,__LINE__,ni->ni_rsn_supp_state); return; }
+ 
+ 	if (ieee80211_is_8021x_akm(ni->ni_rsnakms) ||
+ 	    ni->ni_rsnakms == IEEE80211_AKM_SAE) {
+@@ -250,7 +256,7 @@
+ 		if (pmk == NULL) {
+ 			DPRINTF(("no PMK available for %s\n",
+ 			    ether_sprintf(ni->ni_macaddr)));
+-			return;
++			{ if (ni->ni_rsnakms==IEEE80211_AKM_SAE) printf("Nfa765Wifi: EAPOL SAE reject function=%s line=%u supp_state=%u\n",__func__,__LINE__,ni->ni_rsn_supp_state); return; }
+ 		}
+ 		memcpy(ni->ni_pmk, pmk->pmk_key, IEEE80211_PMK_LEN);
+ 	} else	/* use pre-shared key */
+@@ -276,7 +282,9 @@
+ 		    ether_sprintf(ni->ni_macaddr));
+ 
+ 	/* send message 2 to authenticator using TPTK */
+-	(void)ieee80211_send_4way_msg2(ic, ni, key->replaycnt, &tptk);
++    int error=ieee80211_send_4way_msg2(ic, ni, key->replaycnt, &tptk);
++    if (ni->ni_rsnakms==IEEE80211_AKM_SAE)
++        printf("Nfa765Wifi: EAPOL SAE M2 submission errno=%d\n",error);
+ }
+ 
+ #ifndef IEEE80211_STA_ONLY
+@@ -366,6 +374,8 @@
+     struct ieee80211_eapol_key *key, struct ieee80211_node *ni)
+ {
+ 	struct ieee80211_ptk tptk;
++    if (ni->ni_rsnakms==IEEE80211_AKM_SAE)
++        printf("Nfa765Wifi: EAPOL SAE %s entered supp_state=%u\n",__func__,ni->ni_rsn_supp_state);
+ 	struct ieee80211_key *k;
+ 	const u_int8_t *frm, *efrm;
+ 	const u_int8_t *rsnie1, *rsnie2, *gtk, *igtk;
+@@ -375,30 +385,30 @@
+ #ifndef IEEE80211_STA_ONLY
+ 	if (ic->ic_opmode != IEEE80211_M_STA &&
+ 	    ic->ic_opmode != IEEE80211_M_IBSS)
+-		return;
++		{ if (ni->ni_rsnakms==IEEE80211_AKM_SAE) printf("Nfa765Wifi: EAPOL SAE reject function=%s line=%u supp_state=%u\n",__func__,__LINE__,ni->ni_rsn_supp_state); return; }
+ #endif
+ 	/* discard if we're not expecting this message */
+ 	if (ni->ni_rsn_supp_state != RSNA_SUPP_PTKNEGOTIATING &&
+ 	    ni->ni_rsn_supp_state != RSNA_SUPP_PTKDONE) {
+ 		DPRINTF(("unexpected in state: %d\n", ni->ni_rsn_supp_state));
+-		return;
++		{ if (ni->ni_rsnakms==IEEE80211_AKM_SAE) printf("Nfa765Wifi: EAPOL SAE reject function=%s line=%u supp_state=%u\n",__func__,__LINE__,ni->ni_rsn_supp_state); return; }
+ 	}
+ 	/* enforce monotonicity of key request replay counter */
+ 	if (ni->ni_replaycnt_ok &&
+ 	    BE_READ_8(key->replaycnt) <= ni->ni_replaycnt) {
+ 		ic->ic_stats.is_rx_eapol_replay++;
+-		return;
++		{ if (ni->ni_rsnakms==IEEE80211_AKM_SAE) printf("Nfa765Wifi: EAPOL SAE reject function=%s line=%u supp_state=%u\n",__func__,__LINE__,ni->ni_rsn_supp_state); return; }
+ 	}
+ 	/* make sure that a PMK has been selected */
+ 	if (!(ni->ni_flags & IEEE80211_NODE_PMK)) {
+ 		DPRINTF(("no PMK found for %s\n",
+ 		    ether_sprintf(ni->ni_macaddr)));
+-		return;
++		{ if (ni->ni_rsnakms==IEEE80211_AKM_SAE) printf("Nfa765Wifi: EAPOL SAE reject function=%s line=%u supp_state=%u\n",__func__,__LINE__,ni->ni_rsn_supp_state); return; }
+ 	}
+ 	/* check that ANonce matches that of Message 1 */
+ 	if (memcmp(key->nonce, ni->ni_nonce, EAPOL_KEY_NONCE_LEN) != 0) {
+ 		DPRINTF(("ANonce does not match msg 1/4\n"));
+-		return;
++		{ if (ni->ni_rsnakms==IEEE80211_AKM_SAE) printf("Nfa765Wifi: EAPOL SAE reject function=%s line=%u supp_state=%u\n",__func__,__LINE__,ni->ni_rsn_supp_state); return; }
+ 	}
+ 	/* TPTK = CalcPTK(PMK, ANonce, SNonce) */
+ 	ieee80211_derive_ptk(ni->ni_rsnakms, ni->ni_pmk, ni->ni_macaddr,
+@@ -410,7 +420,7 @@
+ 	if (ieee80211_eapol_key_check_mic(key, tptk.kck, ni->ni_rsnakms) != 0) {
+ 		DPRINTF(("key MIC failed\n"));
+ 		ic->ic_stats.is_rx_eapol_badmic++;
+-		return;
++		{ if (ni->ni_rsnakms==IEEE80211_AKM_SAE) printf("Nfa765Wifi: EAPOL SAE reject function=%s line=%u supp_state=%u\n",__func__,__LINE__,ni->ni_rsn_supp_state); return; }
+ 	}
+ 	/* install TPTK as PTK now that MIC is verified */
+ 	memcpy(&ni->ni_ptk, &tptk, sizeof(tptk));
+@@ -419,7 +429,7 @@
+ 	if ((info & EAPOL_KEY_ENCRYPTED) &&
+ 	    ieee80211_eapol_key_decrypt(key, ni->ni_ptk.kek, ni->ni_rsnakms) != 0) {
+ 		DPRINTF(("decryption failed\n"));
+-		return;
++		{ if (ni->ni_rsnakms==IEEE80211_AKM_SAE) printf("Nfa765Wifi: EAPOL SAE reject function=%s line=%u supp_state=%u\n",__func__,__LINE__,ni->ni_rsn_supp_state); return; }
+ 	}
+ 
+ 	/* parse key data field */
+@@ -475,23 +485,23 @@
+ 	/* first WPA/RSN IE is mandatory */
+ 	if (rsnie1 == NULL) {
+ 		DPRINTF(("missing RSN IE\n"));
+-		return;
++		{ if (ni->ni_rsnakms==IEEE80211_AKM_SAE) printf("Nfa765Wifi: EAPOL SAE reject function=%s line=%u supp_state=%u\n",__func__,__LINE__,ni->ni_rsn_supp_state); return; }
+ 	}
+ 	/* key data must be encrypted if GTK is included */
+ 	if (gtk != NULL && !(info & EAPOL_KEY_ENCRYPTED)) {
+ 		DPRINTF(("GTK not encrypted\n"));
+-		return;
++		{ if (ni->ni_rsnakms==IEEE80211_AKM_SAE) printf("Nfa765Wifi: EAPOL SAE reject function=%s line=%u supp_state=%u\n",__func__,__LINE__,ni->ni_rsn_supp_state); return; }
+ 	}
+ 	/* GTK KDE must be included if IGTK KDE is present */
+ 	if (igtk != NULL && gtk == NULL) {
+ 		DPRINTF(("IGTK KDE found but GTK KDE missing\n"));
+-		return;
++		{ if (ni->ni_rsnakms==IEEE80211_AKM_SAE) printf("Nfa765Wifi: EAPOL SAE reject function=%s line=%u supp_state=%u\n",__func__,__LINE__,ni->ni_rsn_supp_state); return; }
+ 	}
+ 	/* check that the Install bit is set if using pairwise keys */
+ 	if (ni->ni_rsncipher != IEEE80211_CIPHER_USEGROUP &&
+ 	    !(info & EAPOL_KEY_INSTALL)) {
+ 		DPRINTF(("pairwise cipher but !Install\n"));
+-		return;
++		{ if (ni->ni_rsnakms==IEEE80211_AKM_SAE) printf("Nfa765Wifi: EAPOL SAE reject function=%s line=%u supp_state=%u\n",__func__,__LINE__,ni->ni_rsn_supp_state); return; }
+ 	}
+ 
+ 	/*
+@@ -536,7 +546,7 @@
+ 
+ 	/* send message 4 to authenticator */
+ 	if (ieee80211_send_4way_msg4(ic, ni) != 0)
+-		return;	/* ..authenticator will retry */
++		{ if (ni->ni_rsnakms==IEEE80211_AKM_SAE) printf("Nfa765Wifi: EAPOL SAE reject function=%s line=%u supp_state=%u\n",__func__,__LINE__,ni->ni_rsn_supp_state); return; }	/* ..authenticator will retry */
+ 
+ 	/* 
+ 	 * Only install a new pairwise key if we are still expecting a new key,
+@@ -684,6 +694,8 @@
+ 		}
+ 	}
+  deauth:
++    if (ni->ni_rsnakms==IEEE80211_AKM_SAE)
++        printf("Nfa765Wifi: EAPOL SAE M3 result reason=%u port_valid=%u deferred=%u\n",reason,ni->ni_port_valid,deferlink);
+ 	if (reason != 0) {
+ 		IEEE80211_SEND_MGMT(ic, ni, IEEE80211_FC0_SUBTYPE_DEAUTH,
+ 		    reason);
+--- <workspace>/work/nfa765-sae072/Source/network/openbsd/sys/net80211/ieee80211_pae_output.c	2026-11-06 17:44:38
++++ <workspace>/work/nfa765-sae073/Source/network/openbsd/sys/net80211/ieee80211_pae_output.c	2026-11-07 07:45:04
+@@ -131,7 +131,10 @@
+ 		timeout_add_msec(&ni->ni_eapol_to, 100);
+ #endif
+ 
++    int sae=ni->ni_rsnakms==IEEE80211_AKM_SAE;
++    unsigned payload=BE_READ_2(key->paylen);
+ 	error = ifq_enqueue(&ifp->if_snd, m);
++    if (sae) printf("Nfa765Wifi: EAPOL SAE TX info=0x%x payload=%u enqueue_errno=%d\n",info,payload,error);
+ 	if (error)
+ 		return (error);
+ 	if_start(ifp);
+@@ -326,7 +329,7 @@
+ 	m = ieee80211_get_eapol_key(M_DONTWAIT, MT_DATA,
+ 	    (ni->ni_rsnprotos == IEEE80211_PROTO_WPA) ?
+ 		2 + IEEE80211_WPAIE_MAXLEN :
+-		2 + IEEE80211_RSNIE_MAXLEN);
++		2 + IEEE80211_RSNIE_MAXLEN + 3);
+ 	if (m == NULL)
+ 		return ENOMEM;
+ 	key = mtod(m, struct ieee80211_eapol_key *);
+@@ -351,6 +354,10 @@
+ 		BE_WRITE_2(key->keylen, keylen);
+ 	} else	/* RSN */
+ 		frm = ieee80211_add_rsn(frm, ic, ni);
++    /* hostap copies assoc_rsnxe into M2 and the AP compares it exactly
++     * with AssocReq. Omitting it after advertising H2E causes reason 2. */
++    if (ni->ni_rsnprotos==IEEE80211_PROTO_RSN)
++        frm=ieee80211_add_sae_rsnxe(frm,ni);
+ 
+ 	m->m_pkthdr.len = m->m_len = frm - (u_int8_t *)key;
+ 
+--- <workspace>/work/nfa765-sae072/Source/network/tests/extract_assoc6.py	2026-11-06 19:50:00
++++ <workspace>/work/nfa765-sae073/Source/network/tests/extract_assoc6.py	2026-11-07 07:45:04
+@@ -6,7 +6,7 @@
+ for name in ['ieee80211_add_ssid','ieee80211_add_rates','ieee80211_add_xrates',
+     'ieee80211_uapsd_qosinfo','ieee80211_add_qos_capability','ieee80211_add_wme_info','ieee80211_add_rsn_body',
+     'ieee80211_add_rsn','ieee80211_add_wpa','ieee80211_add_htcaps','ieee80211_add_vhtcaps',
+-    'ieee80211_add_hecaps','ieee80211_add_hecaps20_6','ieee80211_getmgmt','ieee80211_get_assoc_req']:
++    'ieee80211_add_hecaps','ieee80211_add_hecaps20_6','ieee80211_getmgmt','ieee80211_add_sae_rsnxe','ieee80211_get_assoc_req']:
+     start=s.index('\n'+name+'(');start=s.rfind('\n',0,start)+1
+     if s[:start].splitlines()[-1].startswith('static '):start=s.rfind('\n',0,start-1)+1
+     print(s[start:s.index('\n}\n',start)+3])
+--- /dev/null	2026-11-07 07:48:17
++++ <workspace>/work/nfa765-sae073/Source/network/tests/eapol_sae_test.c	2026-11-07 07:46:59
+@@ -0,0 +1,81 @@
++/* Actual M1/M2, PMKSA, crypto, RSN encoder, mbufs and interface queue.
++ * Synthetic test keys only. Compare M2 IEs with production AssocReq, as
++ * hostapd wpa_auth.c does before accepting M2. */
++#include "../adapter/internal.h"
++#include <net80211/ieee80211_priv.h>
++#include <net/if_llc.h>
++struct mbuf *ieee80211_get_assoc_req(struct ieee80211com *,struct ieee80211_node *,int);
++#include "../build/test/eapol_impl.c"
++static struct ieee80211com eapol_ic;
++static struct ieee80211_node eapol_ni;
++static unsigned tx_starts;
++static void eapol_start(struct ifnet *ifp) {(void)ifp;++tx_starts;}
++static const uint8_t *find_ie(const uint8_t *p,const uint8_t *end,unsigned id)
++{
++ const uint8_t *found=NULL;
++ while(p+2<=end) {
++  if(p+2+p[1]>end)return NULL;
++  if(p[0]==id) {if(found)return NULL;found=p;}
++  p+=2+p[1];
++ }
++ return p==end?found:NULL;
++}
++#define CHECK(c) do {++*checks;if(!(c)){++*failures;qwzmac_log("FAIL EAPOL SAE %u: %s\n",__LINE__,#c);}}while(0)
++void test_eapol_sae(int *checks,int *failures)
++{
++ struct ieee80211com *ic=&eapol_ic;struct ieee80211_node *ni=&eapol_ni;
++ for(unsigned legacy=0;legacy<2;++legacy) {
++  memset(ic,0,sizeof(*ic));memset(ni,0,sizeof(*ni));tx_starts=0;
++  ic->ic_bss=ni;ic->ic_opmode=IEEE80211_M_STA;ic->ic_state=IEEE80211_S_RUN;
++  ic->ic_caps=IEEE80211_C_MFP;
++  ic->ic_flags=IEEE80211_F_HTON|IEEE80211_F_HEON|IEEE80211_F_RSNON|IEEE80211_F_MFPR;
++  ic->ic_modecaps=1<<IEEE80211_MODE_11AX;ic->ic_lintval=100;
++  ic->ic_he_rxmcs_80=ic->ic_he_txmcs_80=0xfffa;
++  ic->ic_rsngroupmgmtcipher=IEEE80211_CIPHER_BIP;
++  ni->ni_chan=legacy?&ic->ic_channels[36]:&ic->ic_channels6[37];
++  ni->ni_chan->ic_freq=legacy?5180:6135;ni->ni_chan->ic_flags=IEEE80211_CHAN_OFDM;
++  ni->ni_chan->ic_xflags=IEEE80211_CHANX_HE|(legacy?0:IEEE80211_CHANX_6GHZ);
++  ni->ni_rsnprotos=IEEE80211_PROTO_RSN;
++  ni->ni_rsnakms=legacy?IEEE80211_AKM_PSK:IEEE80211_AKM_SAE;
++  ni->ni_rsnciphers=ni->ni_rsncipher=ni->ni_rsngroupcipher=IEEE80211_CIPHER_CCMP;
++  ni->ni_rsncaps=IEEE80211_RSNCAP_MFPC|IEEE80211_RSNCAP_MFPR;
++  ni->ni_flags=IEEE80211_NODE_MFP|IEEE80211_NODE_PMKID;
++  ni->ni_rsn_supp_state=RSNA_SUPP_PTKSTART;
++  ni->ni_rates.rs_nrates=8;const uint8_t rates[]={12,18,24,36,48,72,96,108};
++  memcpy(ni->ni_rates.rs_rates,rates,8);ni->ni_esslen=4;memcpy(ni->ni_essid,"test",4);
++  for(unsigned n=0;n<6;++n){ic->ic_myaddr[n]=0x20+n;ni->ni_macaddr[n]=ni->ni_bssid[n]=0x10+n;}
++  uint8_t pmk[32],id[16];for(unsigned n=0;n<32;++n)pmk[n]=n;memset(id,0x5a,16);memcpy(ni->ni_pmkid,id,16);
++  TAILQ_INIT(&ic->ic_pmksa);ic->ic_if.if_start=eapol_start;ifq_init(&ic->ic_if.if_snd,&ic->ic_if,0);
++  if(!legacy)CHECK(ieee80211_pmksa_add_sae(ic,ni->ni_macaddr,pmk,id,0)!=NULL);
++  else memcpy(ic->ic_psk,pmk,32);
++  struct mbuf *assoc=ieee80211_get_assoc_req(ic,ni,IEEE80211_FC0_SUBTYPE_ASSOC_REQ);
++  CHECK(assoc!=NULL);if(!assoc)continue;
++  const uint8_t *a=mtod(assoc,const uint8_t *)+4,*end=mtod(assoc,const uint8_t *)+assoc->m_len;
++  const uint8_t *arsn=find_ie(a,end,48),*arx=find_ie(a,end,244);CHECK(arsn!=NULL);CHECK((arx!=NULL)==!legacy);
++  struct ieee80211_eapol_key m1={0};m1.paylen[1]=0;m1.replaycnt[7]=7;
++  for(unsigned n=0;n<32;++n)m1.nonce[n]=0xa0+n;
++  ieee80211_recv_4way_msg1(ic,&m1,ni);
++  CHECK(tx_starts==1);CHECK(ni->ni_rsn_supp_state==RSNA_SUPP_PTKNEGOTIATING);
++  CHECK((ni->ni_flags&(IEEE80211_NODE_PMK|IEEE80211_NODE_RSN_NEW_PTK))==(IEEE80211_NODE_PMK|IEEE80211_NODE_RSN_NEW_PTK));
++  struct mbuf *m2=ifq_dequeue(&ic->ic_if.if_snd);CHECK(m2!=NULL);
++  if(m2) {
++   CHECK(m2->m_len>=14+sizeof(struct ieee80211_eapol_key));
++   const struct ether_header *eh=mtod(m2,const struct ether_header *);
++   CHECK(eh->ether_type==htons(ETHERTYPE_EAPOL));CHECK(!memcmp(eh->ether_shost,ic->ic_myaddr,6));CHECK(!memcmp(eh->ether_dhost,ni->ni_macaddr,6));
++   struct ieee80211_eapol_key *k=(void *)(eh+1);unsigned info=BE_READ_2(k->info),pay=BE_READ_2(k->paylen);
++   CHECK(k->desc==EAPOL_KEY_DESC_IEEE80211);CHECK((info&EAPOL_KEY_VERSION_MASK)==(legacy?2:0));
++   CHECK((info&(EAPOL_KEY_PAIRWISE|EAPOL_KEY_KEYMIC))==(EAPOL_KEY_PAIRWISE|EAPOL_KEY_KEYMIC));
++   CHECK(BE_READ_2(k->len)+4==m2->m_len-14);CHECK(pay==m2->m_len-14-sizeof(*k));
++   CHECK(!memcmp(k->replaycnt,m1.replaycnt,8));CHECK(!memcmp(k->nonce,ic->ic_nonce,32));
++   const uint8_t *data=(const void *)(k+1),*last=data+pay;
++   const uint8_t *rsn=find_ie(data,last,48),*rx=find_ie(data,last,244);
++   CHECK(rsn && arsn && rsn[1]==arsn[1] && !memcmp(rsn,arsn,2+arsn[1]));
++   CHECK(legacy ? rx==NULL : rx && arx && rx[1]==arx[1] && !memcmp(rx,arx,2+arx[1]));
++   struct ieee80211_ptk ptk={0};ieee80211_derive_ptk(ni->ni_rsnakms,pmk,ni->ni_macaddr,ic->ic_myaddr,m1.nonce,k->nonce,&ptk);
++   CHECK(!ieee80211_eapol_key_check_mic(k,ptk.kck,ni->ni_rsnakms));
++   m_freem(m2);
++  }
++  m_freem(assoc);ifq_purge(&ic->ic_if.if_snd);
++  struct ieee80211_pmk *p;while((p=TAILQ_FIRST(&ic->ic_pmksa))) {TAILQ_REMOVE(&ic->ic_pmksa,p,pmk_next);explicit_bzero(p,sizeof(*p));free(p,M_DEVBUF,sizeof(*p));}
++ }
++}
+--- /dev/null	2026-11-07 07:48:17
++++ <workspace>/work/nfa765-sae073/Source/network/tests/extract_eapol.py	2026-11-07 07:46:08
+@@ -0,0 +1,10 @@
++"""Test real M1 -> PMKSA -> M2 -> ifqueue code; hardware only is absent."""
++from pathlib import Path
++import os
++for path,names in [
++ (os.environ.get('PAE_OUTPUT_SOURCE','openbsd/sys/net80211/ieee80211_pae_output.c'),['ieee80211_get_eapol_key','ieee80211_send_eapol_key','ieee80211_send_4way_msg2']),
++ ('openbsd/sys/net80211/ieee80211_pae_input.c',['ieee80211_recv_4way_msg1'])]:
++ s=Path(path).read_text()
++ for name in names:
++  a=s.index('\n'+name+'(');a=s.rfind('\n',0,a)+1
++  print(s[a:s.index('\n}\n',a)+3])
+--- <workspace>/work/nfa765-sae072/Source/network/tests/compat_test.c	2026-11-06 19:57:05
++++ <workspace>/work/nfa765-sae073/Source/network/tests/compat_test.c	2026-11-07 07:46:08
+@@ -562,6 +562,7 @@
+ void test_tx_trace(int *,int *);
+ void test_qwx_data_tx(int *,int *);
+ void test_qwx_wmm(int *,int *);
++void test_eapol_sae(int *,int *);
+ int
+ main(void)
+ {
+@@ -583,6 +584,7 @@
+ 	test_qwx_scan(&checks, &failures);
+     test_input6(&checks,&failures);
+     test_assoc6(&checks,&failures);
++    test_eapol_sae(&checks,&failures);
+     test_qwx6(&checks,&failures);
+ 	test_qwx_phy(&checks, &failures);
+ 	test_qwx_rx_seq(&checks, &failures);
+--- <workspace>/work/nfa765-sae072/Source/network/scripts/test-compat.sh	2026-11-06 19:57:05
++++ <workspace>/work/nfa765-sae073/Source/network/scripts/test-compat.sh	2026-11-07 07:46:08
+@@ -38,13 +38,14 @@
+ EXTRACT_WMM_AUTH
+ python3 tests/extract_input6.py > $OUT/input6_impl.c
+ python3 tests/extract_assoc6.py > $OUT/assoc6_impl.c
++python3 tests/extract_eapol.py > $OUT/eapol_impl.c
+ OBJS=()
+ for src in compat/systm.c compat/sync.c compat/task.c compat/uipc_mbuf.c \
+     compat/bus_dma.c openbsd/sys/kern/subr_tree.c compat/qwzmac_debug.c compat/if.c compat/if_ether.c \
+     compat/pbkdf2.c openbsd/sys/crypto/{hmac,sha1,sha2,md5,aes,cmac,key_wrap}.c openbsd/sys/net80211/ieee80211_crypto.c tests/wpa_test.c \
+     openbsd/sys/net80211/ieee80211_node.c tests/node_test.c \
+     tests/wpa_stubs.c tests/qwx_poll_test.c tests/qwx_rx_ring_test.c tests/qwx_htc_test.c tests/qwx_scan_test.c tests/qwx6_test.c \
+-    adapter/phy.c adapter/tx_trace.c tests/qwx_diag_test.c tests/tx_trace_test.c tests/qwx_tx_submit_test.c tests/qwx_wmm_test.c tests/qwx_phy_test.c tests/qwx_rx_seq_test.c tests/qwx_queue_test.c tests/adapter_tx_test.c tests/input6_test.c tests/assoc6_test.c tests/compat_test.c; do
++    adapter/phy.c adapter/tx_trace.c tests/qwx_diag_test.c tests/tx_trace_test.c tests/qwx_tx_submit_test.c tests/qwx_wmm_test.c tests/qwx_phy_test.c tests/qwx_rx_seq_test.c tests/qwx_queue_test.c tests/adapter_tx_test.c tests/input6_test.c tests/assoc6_test.c tests/eapol_sae_test.c tests/compat_test.c; do
+   o=$OUT/${src:t:r}.o; clang "${CF[@]}" -c $src -o $o; OBJS+=$o
+ done
+ clang -std=gnu11 -O1 -g -fsanitize=$SANITIZERS -Wall -c tests/os_user.c -o $OUT/os_user.o

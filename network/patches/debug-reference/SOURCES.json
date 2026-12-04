@@ -1,0 +1,12 @@
+{
+  "linux-v6.6-dp.c": {
+    "url": "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/plain/drivers/net/wireless/ath/ath11k/dp.c?h=v6.6",
+    "sha256": "c18921f5b4f66c83cccb94d7a81cb21869cb2e2a2cddde5a553940e912c6035e"
+  },
+  "existing_references": [
+    "../phy-reference/linux-v6.6-dp_tx.c",
+    "../phy-reference/linux-v6.6-dp_rx.c",
+    "../phy-reference/linux-v6.6-mac-kernel.c",
+    "../wmm-reference/linux-v6.6-wmi.c"
+  ]
+}

@@ -1,0 +1,14 @@
+{
+  "frontend": {
+    "repository": "https://github.com/f0xeri/qwz-macos",
+    "commit": "3e2841227669e6c91ff39c4e7636c56d4d1dc8a2"
+  },
+  "sequoia_abi": {
+    "repository": "https://github.com/laobamac/itlwm",
+    "commit": "738d4c61b5a64433b27c1ab09dba94916ab77d8d",
+    "path": "include/Airport/macOS15"
+  },
+  "target_build": "24H32",
+  "native_runtime_verified": false,
+  "private_mac_supported": false
+}

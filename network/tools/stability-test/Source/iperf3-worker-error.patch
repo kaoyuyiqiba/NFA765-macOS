@@ -1,0 +1,20 @@
+--- a/src/net.c
++++ b/src/net.c
+@@ -669,6 +669,7 @@
+                 return NET_SOFTERROR;
+ 
+                 default:
++                fprintf(stderr, "NFA_DIAG Nwrite fd=%d errno=%d (%s) remaining=%zu\n", fd, errno, strerror(errno), nleft);
+ 		return NET_HARDERROR;
+ 	    }
+ 	} else if (r == 0)
+--- a/src/iperf_client_api.c
++++ b/src/iperf_client_api.c
+@@ -93,6 +93,7 @@
+     return NULL;
+ 
+   cleanup_and_fail:
++    fprintf(stderr, "NFA_DIAG worker exit socket=%d sender=%d i_errno=%d errno=%d (%s)\n", sp->socket, sp->sender, i_errno, errno, strerror(errno));
+     return NULL;
+ }
+ 

@@ -1,0 +1,48 @@
+{
+  "sources": [
+    {
+      "file": "patches/duplex-reference/intel-AirportItlwm.cpp",
+      "reference_local_path": "<workspace>/reference/itlwm-native/AirportItlwm/AirportItlwm.cpp",
+      "sha256": "24f1cd21812f7ba22df2f8f0c8e4245481a70631134ee8c4964ef0b61e4eebf8",
+      "note": "Existing pinned laobamac/itlwm 738d4c6 reference as recorded in airport/CREDITS; this turn did not re-fetch the upstream revision."
+    },
+    {
+      "file": "patches/duplex-reference/intel-AirportItlwmV2.cpp",
+      "reference_local_path": "<workspace>/reference/itlwm-native/AirportItlwm/AirportItlwmV2.cpp",
+      "sha256": "e269283ef11050fed686c9bc6152a6725f3501f6a1d214004ae3f09b26909c19",
+      "note": "Existing pinned laobamac/itlwm 738d4c6 reference as recorded in airport/CREDITS; this turn did not re-fetch the upstream revision."
+    },
+    {
+      "file": "patches/duplex-reference/intel-AirportItlwmEthernetInterface.cpp",
+      "reference_local_path": "<workspace>/reference/itlwm-native/AirportItlwm/AirportItlwmEthernetInterface.cpp",
+      "sha256": "6ed6689199eab3e9d78a4687e92655e88aaa9bbfd9e19477594c74cbea2764a4",
+      "note": "Existing pinned laobamac/itlwm 738d4c6 reference as recorded in airport/CREDITS; this turn did not re-fetch the upstream revision."
+    },
+    {
+      "file": "patches/duplex-reference/intel-LICENSE",
+      "reference_local_path": "<workspace>/reference/itlwm-native/LICENSE",
+      "sha256": "8177f97513213526df2cf6184d8ff986c675afb514d4e68a404010521b880643",
+      "note": "Existing pinned laobamac/itlwm 738d4c6 reference as recorded in airport/CREDITS; this turn did not re-fetch the upstream revision."
+    },
+    {
+      "file": "patches/phy-reference/linux-v6.6-dp_rx.c",
+      "sha256": "867db19ba696720673d4c373266c7e9ecbf437acd80b7f3ec048c2d2a64766fd",
+      "url": "https://github.com/torvalds/linux/blob/v6.6/drivers/net/wireless/ath/ath11k/dp_rx.c"
+    },
+    {
+      "file": "patches/phy-reference/linux-v6.6-dp_tx.c",
+      "sha256": "9378f05e9b4a4e4a15be43d49389bd7d495805991632e29f801d62ed32a1010d",
+      "url": "https://github.com/torvalds/linux/blob/v6.6/drivers/net/wireless/ath/ath11k/dp_tx.c"
+    }
+  ],
+  "functions_inspected": [
+    "ath11k_dp_process_rx",
+    "ath11k_dp_tx",
+    "ath11k_dp_tx_completion_handler",
+    "AirportItlwm::outputPacket",
+    "AirportItlwm::outputStart",
+    "AirportItlwmEthernetInterface::inputPacket"
+  ],
+  "implementation": "Adapts Linux bounded RX servicing to the existing global spl lock and IOKit software IRQ. Intel reference informs macOS queue ownership/flow control comparison; Intel hardware registers and firmware are not transplanted.",
+  "limits": "Root cause of duplex imbalance not yet proven. RX budget is a scheduling fix candidate; old-runtime bidir queue drop delta=0. Existing high-rate upload queue drops do not alone explain duplex failure."
+}

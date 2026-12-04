@@ -1,0 +1,74 @@
+[
+  {
+    "repo": "openbsd/src",
+    "commit": "2916e34df4a5db29d5ee0f6bf3bd2908ea8b67b4",
+    "files": [
+      {
+        "path": "sys/dev/pci/if_qwx_pci.c",
+        "url": "https://raw.githubusercontent.com/openbsd/src/2916e34df4a5db29d5ee0f6bf3bd2908ea8b67b4/sys/dev/pci/if_qwx_pci.c",
+        "bytes": 115014,
+        "sha256": "480e017170b7748da822da19aa96f6698aecbafd428407f0e480c423122351c0"
+      },
+      {
+        "path": "sys/dev/ic/qwx.c",
+        "url": "https://raw.githubusercontent.com/openbsd/src/2916e34df4a5db29d5ee0f6bf3bd2908ea8b67b4/sys/dev/ic/qwx.c",
+        "bytes": 743946,
+        "sha256": "9759fe0e308e154c1202b240f42aa5405e402f9b5f077feadb126e072eece074"
+      },
+      {
+        "path": "sys/dev/ic/qwxvar.h",
+        "url": "https://raw.githubusercontent.com/openbsd/src/2916e34df4a5db29d5ee0f6bf3bd2908ea8b67b4/sys/dev/ic/qwxvar.h",
+        "bytes": 54039,
+        "sha256": "2ef91ae0c97f480464f5cdf241d82cdfd72958b2f64bb4f8436c0c03733085f6"
+      },
+      {
+        "path": "sys/dev/ic/qwxreg.h",
+        "url": "https://raw.githubusercontent.com/openbsd/src/2916e34df4a5db29d5ee0f6bf3bd2908ea8b67b4/sys/dev/ic/qwxreg.h",
+        "bytes": 427297,
+        "sha256": "393d42641593e45e5fd5200bbb232cdb23fc4563a448dc44a95137f93d1bf512"
+      }
+    ]
+  },
+  {
+    "repo": "OpenIntelWireless/itlwm",
+    "commit": "53c51c2cdd6e4b69beb91f310d74c53422b0f8bd",
+    "files": [
+      {
+        "path": "README.md",
+        "url": "https://raw.githubusercontent.com/OpenIntelWireless/itlwm/53c51c2cdd6e4b69beb91f310d74c53422b0f8bd/README.md",
+        "bytes": 3078,
+        "sha256": "f04c97524f66e990ee70cbcc7b06feb464b3abca29a8840b707c2afa235cf3a4"
+      },
+      {
+        "path": "itlwm/itlwm.cpp",
+        "url": "https://raw.githubusercontent.com/OpenIntelWireless/itlwm/53c51c2cdd6e4b69beb91f310d74c53422b0f8bd/itlwm/itlwm.cpp",
+        "bytes": 22264,
+        "sha256": "aa35649f7e0b42fc90f945ee8c5f9ef3aa6b8cf14a287a3d55d1f5f5c471aeb1"
+      }
+    ]
+  },
+  {
+    "repo": "torvalds/linux",
+    "commit": "21a7f44fd0765fcc5194130b28767786eba1d1e7",
+    "files": [
+      {
+        "path": "drivers/net/wireless/ath/ath11k/pci.c",
+        "url": "https://raw.githubusercontent.com/torvalds/linux/21a7f44fd0765fcc5194130b28767786eba1d1e7/drivers/net/wireless/ath/ath11k/pci.c",
+        "bytes": 35184,
+        "sha256": "f409a0355ed6da112c86f32be408ceac13fc1ff3e9cbfd0f6882be73476b9478"
+      },
+      {
+        "path": "drivers/net/wireless/ath/ath11k/Makefile",
+        "url": "https://raw.githubusercontent.com/torvalds/linux/21a7f44fd0765fcc5194130b28767786eba1d1e7/drivers/net/wireless/ath/ath11k/Makefile",
+        "bytes": 927,
+        "sha256": "b91adedbff6a85a6edc7e02fc8695bc6a30327d2d0eb70199aef042eed0d0480"
+      },
+      {
+        "path": "drivers/net/wireless/ath/ath11k/core.h",
+        "url": "https://raw.githubusercontent.com/torvalds/linux/21a7f44fd0765fcc5194130b28767786eba1d1e7/drivers/net/wireless/ath/ath11k/core.h",
+        "bytes": 34091,
+        "sha256": "8e284199835898c9405a904ac25e0b90c946a8748f8e0fb23d19c5e22658e86a"
+      }
+    ]
+  }
+]

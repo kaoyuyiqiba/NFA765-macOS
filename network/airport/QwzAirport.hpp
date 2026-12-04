@@ -1,0 +1,191 @@
+/*
+ * Native Wi-Fi controller over kext/airport_api.h. QwzWifi owns the hardware
+ * and OpenBSD stack. Interface setup, work queue and CoreCapture support are
+ * based on laobamac/itlwm 738d4c6 (airport/CREDITS).
+ * SPDX-License-Identifier: GPL-2.0-only
+ */
+#ifndef QWZ_AIRPORT_HPP
+#define QWZ_AIRPORT_HPP
+#include "PowerWorker.hpp"
+
+#include <Airport/Apple80211.h>
+#include <Airport/macOS15/FaultReporter.h>
+#include <IOKit/IOCommandGate.h>
+#include <IOKit/IOLib.h>
+#include <IOKit/network/IOEthernetController.h>
+#include <IOKit/network/IOBasicOutputQueue.h>
+#include "Callout.hpp"
+#include "DatapathDebug.hpp"
+#include "TcpDebug.hpp"
+#include <os/log.h>
+#include <stdarg.h>
+
+#include "../kext/airport_api.h"
+
+/* IOLog reaches the boot console; os_log preserves the same line for log show. */
+static inline void qwz_airport_log(const char *format, ...)
+    __attribute__((format(printf, 1, 2)));
+static inline void qwz_airport_log(const char *format, ...)
+{
+	char text[384];
+	va_list ap;
+	va_start(ap, format);
+	vsnprintf(text, sizeof(text), format, ap);
+	va_end(ap);
+	IOLog("QwzAirport: %s\n", text);
+	os_log(OS_LOG_DEFAULT, "QwzAirport: %{public}s", text);
+}
+#ifdef NFA_QUIET
+#define ALOG(...) ((void)0)
+#else
+#define ALOG(...) qwz_airport_log(__VA_ARGS__)
+#endif
+
+/* Cancel tc and wait until no invocation of it runs, also one that re-arms itself. */
+static inline void qwz_airport_call_stop(nfa_airport_call_t tc)
+{
+ nfa_airport_call_cancel_wait(tc);
+}
+
+class QwzAirportInterface;
+class QwzAirportEthernet;
+
+class QwzAirport : public IO80211Controller {
+	OSDeclareDefaultStructors(QwzAirport)
+public:
+	/* IOService */
+	bool init(OSDictionary *properties) override;
+	void free() override;
+	IOService *probe(IOService *provider, SInt32 *score) override;
+	bool start(IOService *provider) override;
+	void stop(IOService *provider) override;
+
+	/* IONetworkController / IOEthernetController */
+	IOWorkLoop *getWorkLoop() const override;
+	bool createWorkLoop() override;
+	IONetworkInterface *createInterface() override;
+	IOOutputQueue *createOutputQueue() override;
+	bool configureInterface(IONetworkInterface *netif) override;
+	UInt32 outputPacket(mbuf_t m, void *param) override;
+	IOReturn getHardwareAddress(IOEthernetAddress *addr) override;
+	IOReturn setHardwareAddress(const void *addr, UInt32 len) override;
+	IOReturn publishMacAddress(const uint8_t[6]);
+	IOReturn setPromiscuousMode(bool active) override;
+	IOReturn setMulticastMode(bool active) override;
+	IOReturn setMulticastList(IOEthernetAddress *addrs, UInt32 count) override;
+	IOReturn selectMedium(const IONetworkMedium *medium) override;
+	UInt32 getFeatures() const override;
+	const OSString *newVendorString() const override;
+	const OSString *newModelString() const override;
+
+	/* IO80211Controller */
+	bool createWorkQueue() override;
+	IO80211WorkQueue *getWorkQueue() const override;
+	CCLogStream *getLogger() const override { return fLogger; }
+	bool getLogPipes(CCPipe **log, CCPipe **events, CCPipe **snapshots) override;
+	CommonFaultReporter *getFaultReporterFromDriver() override;
+	bool requiresExplicitMBufRelease() override { return false; }
+	bool flowIdSupported() override { return false; }
+	SInt32 monitorModeSetEnabled(bool, unsigned int) override { return kIOReturnSuccess; }
+	IOReturn requestQueueSizeAndTimeout(unsigned short *, unsigned short *) override
+	    { return kIOReturnSuccess; }
+	SInt32 enableFeature(IO80211FeatureCode code, void *data) override;
+	bool isCommandProhibited(int) override { return false; }
+	SInt32 handleCardSpecific(IO80211SkywalkInterface *, unsigned long, void *, bool) override
+	    { return 0; }
+	IOReturn getDRIVER_VERSION(IO80211SkywalkInterface *, apple80211_version_data *) override;
+	IOReturn getHARDWARE_VERSION(IO80211SkywalkInterface *, apple80211_version_data *) override;
+	IOReturn getCARD_CAPABILITIES(IO80211SkywalkInterface *, apple80211_capability_data *) override;
+	IOReturn getPOWER(IO80211SkywalkInterface *, apple80211_power_data *) override;
+	IOReturn setPOWER(IO80211SkywalkInterface *, apple80211_power_data *) override;
+	IOReturn getCOUNTRY_CODE(IO80211SkywalkInterface *, apple80211_country_code_data *) override;
+	IOReturn setCOUNTRY_CODE(IO80211SkywalkInterface *, apple80211_country_code_data *) override;
+	IOReturn setGET_DEBUG_INFO(IO80211SkywalkInterface *, apple80211_debug_command *) override
+	    { return kIOReturnSuccess; }
+
+	/* For QwzAirportInterface */
+	const qwz_airport_driver *driver() const { return &fDrv; }
+	IOCommandGate *gate() const { return fGate; }
+	bool radioOn() const { return fPowerState != 0; }
+	QwzPower::Request powerRequest();
+	void wclFirmwareReady() { scheduleRadio(); }
+	void bsdAttached();
+	bool nativeDataMode() const { return fNativeData; }
+ void receiveHandoff(bool ok) { fDataDiag.add(ok ? NfaDatapath::RxAccepted : NfaDatapath::RxHandoff); }
+ bool tcpObserve(unsigned, const void *, size_t);
+ void tcpCompare(mbuf_t, const void *, size_t);
+ uint64_t tcpNow() const;
+ void tcpDuration(bool, uint64_t);
+ void tcpTxMetadata(mbuf_t);
+	void nativeLink(bool up, uint64_t rate);
+	void refreshNativeRate(uint64_t rate);
+	static void frontInput(void *, const void *, size_t);
+	void bsdDetached();
+	void macAddress(uint8_t mac[6]) const { memcpy(mac, fMac, sizeof(fMac)); }
+
+private:
+	static IOReturn macCommand(OSObject *, void *, void *, void *, void *);
+	bool startController(IOService *provider);
+	void stopTxQueue();
+ void publishDebug();
+ NfaDatapath::Counters fDataDiag;
+ bool fDebugEnabled;
+ unsigned fTxCapacity;
+ uint64_t fDebugLastNs;
+ IOSimpleLock *fTcpLock;
+ NfaTcp::Snapshot *fTcp;
+ void initTcpDebug();
+ void publishTcpDebug(uint64_t);
+	void trace(const char *stage);
+	void stopAsync();
+	static int park(void *);
+	static IOReturn parkGated(OSObject *, void *, void *, void *, void *);
+	IOLock *fAsyncLock;
+	void scheduleRadio();
+	static void radioTc(thread_call_param_t, thread_call_param_t);
+	bool initCCLogs();
+	void releaseAll();
+	bool createMediumTables();
+	static void frontEvent(void *cookie, int event, const void *data, size_t len);
+	static IOReturn radioGated(OSObject *owner, void *a0, void *, void *, void *);
+	static void powerTc(thread_call_param_t p0, thread_call_param_t p1);
+
+	IOService		*fQwz;		/* provider: QwzWifi */
+	qwz_airport_driver	 fDrv;
+	qwz_airport_front	 fFront;
+	bool			 fConnected;
+	bool fNativeData;
+	volatile unsigned fNativeLinkUp;
+	uint64_t fNativeRate;
+	uint8_t			 fMac[6];
+
+	IO80211WorkQueue	*fWorkQueue;
+	IOCommandGate		*fGate;
+	QwzAirportInterface	*fNetIf;	/* the Wi-Fi interface WCL uses */
+	QwzAirportEthernet	*fBsdIf;	/* its BSD (data) interface */
+	IOBasicOutputQueue *fTxQueue; /* extra owning reference until seam drained */
+
+	uint8_t			 fPowerState;	/* reported state; hardware events also update it */
+	uint32_t fPowerSerial;
+	volatile int		 fPowerWanted;	/* for powerTc() */
+	nfa_airport_call_t		 fPowerTc;
+	nfa_airport_call_t		 fRadioTc;
+	/* Atomic rendezvous between start(), BSD attachment and radio events. */
+	enum { Started = 1, BSDAttached = 2, Stopping = 4 };
+	IOLock			*fLifecycleLock;
+	unsigned		 fLifecycle;
+	int			 fRadioState;
+
+	CCPipe			*fLogPipe;
+	CCPipe			*fDataPathPipe;
+	CCPipe			*fSnapshotsPipe;
+	bool			 fLogPipeStarted;
+	bool			 fDataPathPipeStarted;
+	bool			 fSnapshotsPipeStarted;
+	CCLogStream		*fLogger;
+	CCStream		*fFaultStream;
+	CCFaultReporter		*fCoreFaultReporter;
+	IO80211FaultReporter	*fFaultReporter;
+};
+
+#endif /* QWZ_AIRPORT_HPP */

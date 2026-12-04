@@ -1,0 +1,11 @@
+network/build/
+__pycache__/
+*.pyc
+.DS_Store
+/network/tools/stability-test/Tools/
+/network/scripts/package-reconnect075.py
+/network/scripts/package-panic076.py
+/runtime/
+/EFI/
+*.panic
+*.dSYM/

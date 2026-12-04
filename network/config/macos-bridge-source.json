@@ -1,0 +1,395 @@
+{
+  "repo": "f0xeri/qwz-macos",
+  "commit": "3e2841227669e6c91ff39c4e7636c56d4d1dc8a2",
+  "files": [
+    {
+      "path": "compat/pci.c",
+      "sha256": "fdb997e4f3d71643dae05f638cd0703546bc164c51f805f92419824740a36ab4"
+    },
+    {
+      "path": "compat/if.c",
+      "sha256": "f9ebadfaaa400e9278e256627f9f9751c4c23362084c3af679b0fc408af019f5"
+    },
+    {
+      "path": "compat/task.c",
+      "sha256": "4e97841bb75c9f80474ae8391f9b08e90918cacf8a74115e6c4fd717a039c3bc"
+    },
+    {
+      "path": "compat/uipc_mbuf.c",
+      "sha256": "6be5910749ee5ee6f5a96d392266bb147336f861dac02e212fa13ce826a10474"
+    },
+    {
+      "path": "compat/sync.c",
+      "sha256": "473697627ca37ddd2c613061e49b326038bea328c6112a874db58458281e99fd"
+    },
+    {
+      "path": "compat/bus_dma.c",
+      "sha256": "d4ecffdc2772f71d579cf707ef1798fbe30a0d283558e4a1e5f18fd5add05b0e"
+    },
+    {
+      "path": "compat/qwzmac_debug.c",
+      "sha256": "7be7b27940b8ce08919d5ac59566816aa1fddd783463694323cefe207d75c937"
+    },
+    {
+      "path": "compat/if_ether.c",
+      "sha256": "0027fdf6f2738607b50f1ae0db69b9726cfaa7ba24223fc236bb5039bc6724a7"
+    },
+    {
+      "path": "compat/systm.c",
+      "sha256": "e267eb75053496a84a9e6a199a677dced1b7b01962566e6351c0efeaf0fc96bc"
+    },
+    {
+      "path": "compat/pbkdf2.c",
+      "sha256": "0e4114df831d78f560cb6a6d061064278f77fabff71e21b55675166f2057326f"
+    },
+    {
+      "path": "compat/include/bridge.h",
+      "sha256": "7f7888209638bf345a786e0e43fe28db4d6f82bf2bc7738dc68e9f5056b96dc1"
+    },
+    {
+      "path": "compat/include/vlan.h",
+      "sha256": "bc9867a13aed453815576ddaef14a2539cf21254a6981fe2eb9b812464086077"
+    },
+    {
+      "path": "compat/include/bpfilter.h",
+      "sha256": "dc5bcb69caf7b98f689dfc278aacd3ab14073c8fbd2a33b1078d9db8cfc0463c"
+    },
+    {
+      "path": "compat/include/net/if_var.h",
+      "sha256": "8e30e434af8caa969accd6f2b706c2dfc7466dbbb7d4f7f3f6255a39c96d46a5"
+    },
+    {
+      "path": "compat/include/net/bpf.h",
+      "sha256": "f26320cd1e0bc99ceb764d8ae77d25a7d07f249ce3d08df0661e56581b3637f6"
+    },
+    {
+      "path": "compat/include/net/route.h",
+      "sha256": "8d61ed934f72f6d7e78ca770761a764d0c4c9b3f2888a038b4c800682c0960f7"
+    },
+    {
+      "path": "compat/include/net/if.h",
+      "sha256": "41bf98b014676e8f037afca2f9a457e5d4c0323078fc2aa8046cc2b67843327c"
+    },
+    {
+      "path": "compat/include/netinet/if_ether.h",
+      "sha256": "fc78ab6ffe473b2c9f5129b83f325d3aed55ebaf7066b70848d649dabab5ea2f"
+    },
+    {
+      "path": "compat/include/netinet/in.h",
+      "sha256": "0af95837811dc07e0b80711ddd9f93401b690f3836cdc4dd4d31b4c852500db6"
+    },
+    {
+      "path": "compat/include/qwzmac/os.h",
+      "sha256": "b96e13df4ef2cb340c9cff06abde7d40ad05b24f118114440d3215655e12fe30"
+    },
+    {
+      "path": "compat/include/qwzmac/scan_observation.h",
+      "sha256": "e926452539ed0662b62a6429f02872ce73fb40feb7eb934b87f0a3f6ffa26efd"
+    },
+    {
+      "path": "compat/include/qwzmac/attach.h",
+      "sha256": "93cc6da11e24f50258efd9513888998049ca401f8164f9ecd2cd76ec2dd97ab1"
+    },
+    {
+      "path": "compat/include/qwzmac/pbkdf2.h",
+      "sha256": "8826edfe46c71fef815a33c432307de87fdcf51d90575b442e0fbc9a39179d56"
+    },
+    {
+      "path": "compat/include/sys/time.h",
+      "sha256": "10d0b7c515bf0a0edf304734da1794b792950dea6c55cd675bc5bbb235a6ed47"
+    },
+    {
+      "path": "compat/include/sys/ioctl.h",
+      "sha256": "6e82a2c13b92e523054c9526e6b6401b2b23030bb05d9023948fb28195eb2b7a"
+    },
+    {
+      "path": "compat/include/sys/pledge.h",
+      "sha256": "786ccbe5c2c13c9fd3d71a1ebec37cd7e748f824ca688fa262d848bbc1dd666a"
+    },
+    {
+      "path": "compat/include/sys/task.h",
+      "sha256": "8e8eee6bece58506b186dc3ecd10ca5a48115ce1a5b64a689a98cb655b6fa85f"
+    },
+    {
+      "path": "compat/include/sys/device.h",
+      "sha256": "a98493327d1f71525b7e6e79121a908f203a2b056c7a1e08791b0a1f1a8ff1e3"
+    },
+    {
+      "path": "compat/include/sys/malloc.h",
+      "sha256": "00b859ed3941b36f70340cf27b668f5f71581a1ef15461ddc3fcf7086879e42b"
+    },
+    {
+      "path": "compat/include/sys/vnode.h",
+      "sha256": "d579c5cc22460bc953d45b617ce47e21c1de441e4abe29bec100ff5ca70a0c57"
+    },
+    {
+      "path": "compat/include/sys/proc.h",
+      "sha256": "409fec02493ebecc24b0306f3872050afb3a530d9bee2b687c636c5b0b44c622"
+    },
+    {
+      "path": "compat/include/sys/namei.h",
+      "sha256": "0d4dfb722f944e7c963c69a2dc3fedec4507f56d4613c9a557f9700913bc1e21"
+    },
+    {
+      "path": "compat/include/sys/types.h",
+      "sha256": "9f3d7469d4d6072407dcc69ae53de14d9c8a9713fd285dcb8ba5668a27a0dce8"
+    },
+    {
+      "path": "compat/include/sys/endian.h",
+      "sha256": "a5b79c750838df2cee4a189745757d71a36c1d8533bfb62758eab231dad0711f"
+    },
+    {
+      "path": "compat/include/sys/systm.h",
+      "sha256": "3feea3fe8e4a2c773a3daf581b9c4d70c3c5439983546cfa176bd33254a5ee1f"
+    },
+    {
+      "path": "compat/include/sys/lock.h",
+      "sha256": "77b8efb4fbfa41dba7ef3c6c680b37997e1c7ba32abb1d4b15151c10de4b2993"
+    },
+    {
+      "path": "compat/include/sys/fcntl.h",
+      "sha256": "3946362c1eb09498b0c972f23e2f88855b3217c1a7a6e47e1d0cf407712faffa"
+    },
+    {
+      "path": "compat/include/sys/stat.h",
+      "sha256": "8c3df6eddc3e152272e17a5b1e63d1ef45dc032c820215840738b35716ae6613"
+    },
+    {
+      "path": "compat/include/sys/rwlock.h",
+      "sha256": "be8cae1c5342e1eb851b60b469552c01fb1800686ab496b7551b686a28060122"
+    },
+    {
+      "path": "compat/include/sys/syslog.h",
+      "sha256": "f704cca1decbdc96de4cdd2a7a62d2abe9821d5931686c1a543ecf3fb65ed443"
+    },
+    {
+      "path": "compat/include/sys/_null.h",
+      "sha256": "0ca630dfad88c13720588b7b0ae1e5c01f26df9d4230825394cd00e1cc08b44c"
+    },
+    {
+      "path": "compat/include/sys/mbuf.h",
+      "sha256": "14da5819eafc1b97687d9d3a9e5a2dd721ecd289cb3dc8ca9dab587fc4b4c3ac"
+    },
+    {
+      "path": "compat/include/sys/param.h",
+      "sha256": "ec624fbc1faf58a287a9f4c05f0e9ede69d237db60518ed00e63555e95ac0603"
+    },
+    {
+      "path": "compat/include/sys/sysctl.h",
+      "sha256": "d4f0baa2ee5051d1e612272686a09db4863083ef2b6b544fe7fd8636ca6764bd"
+    },
+    {
+      "path": "compat/include/sys/kernel.h",
+      "sha256": "fd6017f8b71e6e92921e11da80f46cedd841e0055e139cab988554acc9c7cefa"
+    },
+    {
+      "path": "compat/include/sys/refcnt.h",
+      "sha256": "90d1cdcf68176faf2324a0b6f0bb5b4524ab1f3dbd10480800395799d33cacb0"
+    },
+    {
+      "path": "compat/include/sys/ioccom.h",
+      "sha256": "8a931328f15d23fe9ce6911df2fc3b1f16442a194c72389742547ca8366cd2b9"
+    },
+    {
+      "path": "compat/include/sys/errno.h",
+      "sha256": "572e96fca55320010c35fa7a2de31f29a2f550f2ad8c5ce4df086679f0866491"
+    },
+    {
+      "path": "compat/include/sys/mutex.h",
+      "sha256": "122511dd1bcfe5ef01cb381f885c64ee1565b35f19bfcee75eedec0cdd34c576"
+    },
+    {
+      "path": "compat/include/sys/timeout.h",
+      "sha256": "ce980fd3fb6211e9bd6dc6f5663c5903fd585ce1fa1fc47d8fff65e9c0cb2bee"
+    },
+    {
+      "path": "compat/include/sys/socket.h",
+      "sha256": "c346fd35a7029b5630bea2765c578dd19e0415465de78bcbb95be94bc1bfb8a3"
+    },
+    {
+      "path": "compat/include/sys/stdint.h",
+      "sha256": "dbbbec196e968ca95f312f7da86d80e3eaa991969716f5be506b4dd9e4e7c822"
+    },
+    {
+      "path": "compat/include/sys/atomic.h",
+      "sha256": "37dceaa79ebebece1041787fa29e6227fb68eb879697b41dabe581ab89f78cdd"
+    },
+    {
+      "path": "compat/include/machine/bus.h",
+      "sha256": "66022a8108eb57e15512dd60f9a221f7dcc71acaa5b42fbcce1e13b982b19609"
+    },
+    {
+      "path": "compat/include/machine/intr.h",
+      "sha256": "42a8d26d6cbc9d3c184e0a02648db46111fa6c2e98cdae982d92686a1b92de1d"
+    },
+    {
+      "path": "compat/include/dev/pci/pcidevs.h",
+      "sha256": "b2494e32afbe7e61f42156fe8ea76d3565c89f7b76e9d152e3e40ea9299fd676"
+    },
+    {
+      "path": "compat/include/dev/pci/pcivar.h",
+      "sha256": "3cba143437589f8ea62371344e055eba9f04ca35d30a2e33d994e2e17bc88a99"
+    },
+    {
+      "path": "compat/include/dev/ofw/openfirm.h",
+      "sha256": "d817a2a0e7a2800a4364a8707b3a2b7786c555b99503b607eed50bb627c3e737"
+    },
+    {
+      "path": "adapter/internal.h",
+      "sha256": "06881535e5574ddda13d6c747862b52fbd53243c52f730c639ca364dd293d61d"
+    },
+    {
+      "path": "adapter/control.c",
+      "sha256": "f55cac48d6649e1b678acff17944e7aeacf44960a127c8bf6bcaa60816deb516"
+    },
+    {
+      "path": "adapter/README.md",
+      "sha256": "c8d278be30b21e69b001354635e4c0500073975574fce4e562dd5b67dbf79d1e"
+    },
+    {
+      "path": "adapter/status.c",
+      "sha256": "894348c7ea8e819a40767cad1a52ceefad1a57a133a5c231ce77f95dd40ddc9d"
+    },
+    {
+      "path": "adapter/device.c",
+      "sha256": "c59465bdf98461265a811f1a9eb67ac2a29047b92a54e178adf4b7285f5a1926"
+    },
+    {
+      "path": "kext/heliport.h",
+      "sha256": "c708278078535f82c79084d2ab1cee4be3881f5be0a58071f73a4905c1f2282d"
+    },
+    {
+      "path": "kext/QwzWifi.h",
+      "sha256": "21f497c3a2555e2ddf9d2f8743d27d14068692dd81f0155e943f44f0ba4e6084"
+    },
+    {
+      "path": "kext/os_lock.cpp",
+      "sha256": "412375aef3f75d08ec0933fe0b87f1774542800de91dbbd606dfc96e6a2428cf"
+    },
+    {
+      "path": "kext/QwzUserClient.cpp",
+      "sha256": "94a57a4b233e1608c854d04f9c9bb96ca439037fc0a1349b1cf67defb18a4823"
+    },
+    {
+      "path": "kext/airport_api.h",
+      "sha256": "0376dc42fb87d8c85fc7147f910a4e0f4d73e352aab6bc9950def01f65cc3679"
+    },
+    {
+      "path": "kext/os_timer.cpp",
+      "sha256": "6514f7cbccb71053e5ab4f371f00a75bd438d0763994cf9783a51caaa0e002eb"
+    },
+    {
+      "path": "kext/firmware.S",
+      "sha256": "b754902b53f838f784c6cbf0d86db4c8e063e8d10c8b68f1b735d38aafbd00c2"
+    },
+    {
+      "path": "kext/kmod_info.c",
+      "sha256": "85e1a362fc90edbb897be0ab12f16a66e783c9de8f9927c7e17df1110c5f768c"
+    },
+    {
+      "path": "kext/os_bridge.h",
+      "sha256": "456624e01beef6a11e843d87f618ddafda1baad4f662723b5e5049b68164b8d5"
+    },
+    {
+      "path": "kext/QwzWifi.cpp",
+      "sha256": "00b697e30d9f4a9c71cc1c210b40a7facdbb883def97f57d82ec37012756b833"
+    },
+    {
+      "path": "kext/qwzlog.cpp",
+      "sha256": "9dd715e166c6242bb2c4d141d3c098676e58efba5105b599f35bd1cd593c33aa"
+    },
+    {
+      "path": "kext/Info.plist",
+      "sha256": "84d40ce205c23bf4827071b02552583ecb365ec8422ab08280b704557f675ca4"
+    },
+    {
+      "path": "kext/os_bridge.cpp",
+      "sha256": "7e3adfea87a404d9024c5dcf6ffb0ce535099bf41f9823cb9a41a257327247d9"
+    },
+    {
+      "path": "tests/os_user.c",
+      "sha256": "63979f2def91f1371258512422f41208a5a10b5aeff00a6fbd8b3e1e5542f19e"
+    },
+    {
+      "path": "tests/airport_power_test.cpp",
+      "sha256": "7dcd33ff233226c12c23f54da86dc7fe8fe06fb0293ec75c8baaa86dcc1d9157"
+    },
+    {
+      "path": "tests/qwz_htc_test.c",
+      "sha256": "5f254604b6f1aa52deab79428a599d84590f4f24f620095c14801fb851770d59"
+    },
+    {
+      "path": "tests/wpa_stubs.c",
+      "sha256": "1b4ec79c0af5dc1a087acf537fbffdc3e1b6f69c788030864f606011c4f82046"
+    },
+    {
+      "path": "tests/compat_test.c",
+      "sha256": "56306184685d99306106007563aac1cc1090fca7e8c69c3150ed85a97b8c7524"
+    },
+    {
+      "path": "tests/airport_extended_bss_test.cpp",
+      "sha256": "e32e435fb0a328e266488a0e74ca9810a8d831c811417338eb5e0ff18ed238ef"
+    },
+    {
+      "path": "tests/README.md",
+      "sha256": "0e3568b876079d9f36c166ac618235bfe6e9ce0345dde740c5484b36503354ec"
+    },
+    {
+      "path": "tests/kernel_api.h",
+      "sha256": "8b0d92e72e92d02583ed1e84ddb1967642268231d17d0ad793ae2e2f949fad33"
+    },
+    {
+      "path": "tests/node_test.c",
+      "sha256": "47ac85d99b9eadc5084728102f5851cc6ab0caa5c640d68f9322fe1622bf8994"
+    },
+    {
+      "path": "tests/airport_current_link_test.cpp",
+      "sha256": "b0545667919cb62f0cec5bc16c99646c059a533db3a1a362f1d8b73859cf8e9b"
+    },
+    {
+      "path": "tests/airport_join_test.cpp",
+      "sha256": "8154833e196cc7b3c7ceba8a70d9f0905a85dda43677bfc506c2766f1aa21465"
+    },
+    {
+      "path": "tests/airport_scan_test.cpp",
+      "sha256": "65de6ad75393ef168fb772f5d7bf3a8a32feab2f8383581303d4888242fdb962"
+    },
+    {
+      "path": "tests/extract_qwz_htc.py",
+      "sha256": "6c090cfb3f52740a59a861a5269101353b8f93fe6632a0b9a7c6b50bc31d49f7"
+    },
+    {
+      "path": "tests/kernel_api.cpp",
+      "sha256": "a5abf3f3a43b93d13462d936517bcba7210d9e6b3d7196465562b744ebc6fdde"
+    },
+    {
+      "path": "tests/wpa_test.c",
+      "sha256": "3797c85653bd15b6b83cc412332ab2889bec045b3087400e7878d28d51b32a4e"
+    },
+    {
+      "path": "tests/kernel/kern/thread_call.h",
+      "sha256": "56f4f738de1d850dd5dbede977aac4ca75145c9b2b6e19e240ce1a3dbbf19129"
+    },
+    {
+      "path": "tests/kernel/kern/thread.h",
+      "sha256": "ebc25ff9a461b93c339ab1a44103da1375f4ef2abb6e5579baabd29991659b7a"
+    },
+    {
+      "path": "tests/kernel/kern/clock.h",
+      "sha256": "49b7567cac9c4402f0fed6a2c1af4f7cd4bae2fa8137f15a37504ce04ae162f2"
+    },
+    {
+      "path": "tests/kernel/IOKit/IOLocks.h",
+      "sha256": "198771c32f8726ef2e086f90363dc658d2312caab9ea843df57c9023a762fa77"
+    },
+    {
+      "path": "tests/kernel/IOKit/IOLib.h",
+      "sha256": "3ea9b58d2825ffd67da1474d570716656ca6bfe56599abb1c8311479b45077d6"
+    },
+    {
+      "path": "tests/kernel/libkern/OSDebug.h",
+      "sha256": "466423554b396dbbf4ab876b8d06d3bfdf781aa19ff96574bd0d590dde1d53c1"
+    }
+  ],
+  "notes": "Pristine import before NFA765/ath11k adaptations; inherited GPL/ISC notices retained."
+}

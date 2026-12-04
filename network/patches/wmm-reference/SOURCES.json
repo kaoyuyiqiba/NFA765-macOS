@@ -1,0 +1,25 @@
+{
+  "sources": [
+    {
+      "file": "patches/wmm-reference/linux-v6.6-wmi.c",
+      "sha256": "34eedc732341d52c131dc2d4cb2ea6f3ec56a326521cc2c21785077444d8a388",
+      "source": "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/plain/drivers/net/wireless/ath/ath11k/wmi.c?h=v6.6"
+    },
+    {
+      "file": "patches/phy-reference/linux-v6.6-mac-kernel.c",
+      "sha256": "2e450b8aac9be16bed08cf0708a0f249942ff5213a949d8f5f3c0d2fb5064355",
+      "source": "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/plain/drivers/net/wireless/ath/ath11k/mac.c?h=v6.6"
+    },
+    {
+      "file": "patches/phy-reference/linux-v6.6-wmi.h",
+      "sha256": "e91ac977d0bf210feb93f4985072899ebd60e3e30d9544a04afca953d2eb76a0",
+      "source": "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/plain/drivers/net/wireless/ath/ath11k/wmi.h?h=v6.6"
+    }
+  ],
+  "functions": [
+    "ath11k_mac_op_conf_tx",
+    "ath11k_wmi_send_wmm_update_cmd_tlv"
+  ],
+  "implementation": "Map net80211 ECW exponents to actual CW; retain TXOP in 32us units; preserve BE/BK/VI/VO wire order and Linux nested TLV tag. Defer RX-context callbacks onto reference-counted state work queue, cancel on state exit/stop, apply defaults before authentication and negotiated values before VDEV up. No per-packet logging.",
+  "limits": "Confirmed missing configuration path, not proven sole cause of duplex imbalance. Successful WMI transport submission has no separate firmware WMM acknowledgement. New candidate requires manual reboot and repeated full-load tests."
+}
