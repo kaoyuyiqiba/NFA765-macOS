@@ -1,19 +1,36 @@
-# NFA765 macOS Wi-Fi and Bluetooth Audio
+# NFA765 macOS · Wi-Fi & Bluetooth
 
-[简体中文](README.md) | **English**
+[简体中文 / Bilingual homepage](README.md#简体中文) | **English**
 
-Experimental macOS support for **Qualcomm NFA765 / WCN6855**. This repository contains Wi-Fi source and firmware, an independent aptX / LHDC Bluetooth audio module, and a sanitized OpenCore configuration from the test machine.
+Experimental macOS wireless support for **Qualcomm NFA765 / WCN6855**, bringing native Wi-Fi menus, Bluetooth pairing and aptX / LHDC Sound outputs together in one project overview. This repository contains Wi-Fi source and firmware, the Bluetooth audio extension, and a sanitized OpenCore reference from the test machine.
 
-## Components and versions
+## Features, versions and entry points
 
-| Component | Version | Documentation |
+| Feature | Version / format | Support and entry point |
 | --- | --- | --- |
-| Wi-Fi drivers | **0.8.0** | Native Wi-Fi menu, Nfa765Wifi / Nfa765Airport; [downloads](https://github.com/kaoyuyiqiba/NFA765-macOS/releases/tag/v0.8.0) |
-| aptX / LHDC audio extension | **0.2.0 experimental** | [English guide](addons/nfa765-audio/README.en.md) · [中文说明](addons/nfa765-audio/README.md) |
-| Bluetooth base | **0.5 (historical baseline during audio development)** | Independent of the Wi-Fi and audio versions; see the OC component record below |
-| OpenCore reference configuration | **1.0.8** | [Sanitization and deployment notes, Chinese](OpenCore/README.md); specific to the test machine |
+| Wi-Fi networking | **0.8.0** | Native menu, 2.4/5 GHz, experimental 6 GHz SAE, HE 80/160 MHz; [driver downloads](https://github.com/kaoyuyiqiba/NFA765-macOS/releases/tag/v0.8.0) |
+| Bluetooth pairing and connection | Historical audio-development baseline **0.5** | Native macOS Bluetooth settings; OC separately records Nfa765Bluetooth **0.1.0**, a different version reference |
+| Classic aptX audio | Extension **0.2.0 experimental**; 44.1 kHz stereo, 352.8 kbps | Native Sound output, volume and mute; [installation and automatic connection](addons/nfa765-audio/README.en.md) |
+| LHDC V2 audio | Same extension **0.2.0 experimental**; 44.1 kHz / 24-bit, target 400 kbps variable bitrate | Tested with IE 80S BT; [validation and aptX fallback](addons/nfa765-audio/README.en.md) |
+| OpenCore reference | **1.0.8** | [Sanitized machine-specific configuration, Chinese](OpenCore/README.md); hardware adaptation required |
 
-## Native Bluetooth audio extension
+Wi-Fi, the Bluetooth base and the audio extension have separate version numbers. A unified repository and homepage do not make them one driver version; the audio extension does not replace the Wi-Fi drivers or EFI.
+
+## Features and validation
+
+### Wi-Fi
+
+- Native Wi-Fi menu and 2.4/5 GHz scanning/connection paths; 6 GHz SAE is experimental.
+- HE 80/160 MHz negotiation; **no claim of 320 MHz support**. PHY rate is not download throughput.
+- One hardware check each passed for initial fixed private address connection, disconnect/reconnect, and returning to the factory address when private addressing was disabled.
+- Initial connection with a new rotating private address passed: macOS reported rotating mode, Mac/AP addresses agreed, authentication and DHCP succeeded, and a short ping test passed.
+- macOS generates addresses and controls the rotation schedule. The driver serializes address changes, clears authentication state from the old identity, and rejects stale completion events.
+- **The next scheduled address rotation, sleep/wake, cross-hardware compatibility and long-term stability remain unverified.**
+- **Performance and stability under sustained simultaneous upload/download remain unresolved.** Short ping tests do not establish load-test success.
+
+The implementation uses OpenBSD qwx/net80211 with a macOS compatibility layer, a separate Airport frontend for the system menu, and a user-space SAE authentication service.
+
+### Bluetooth and native audio
 
 The [aptX / LHDC audio module](addons/nfa765-audio/README.en.md) is independent of Wi-Fi 0.8.0. Its version is **0.2.0 experimental**; the Bluetooth baseline used during development remains **0.5**. It does not replace the repository's Wi-Fi drivers or OpenCore configuration.
 
@@ -23,6 +40,10 @@ The [aptX / LHDC audio module](addons/nfa765-audio/README.en.md) is independent 
 - **Actual reboot, sleep/wake, long-term stability and other headsets remain untested.** The implementation uses an experimental classic Bluetooth transport in a user process.
 
 [Build, installation, automatic connection and aptX fallback](addons/nfa765-audio/README.en.md) · [Third-party notices](addons/nfa765-audio/THIRD_PARTY_NOTICES.md) · [Validation records](addons/nfa765-audio/research/lhdc/validation.json)
+
+Classic aptX uses **44.1 kHz stereo at 352.8 kbps**. LHDC's 24-bit setting describes encoder input depth, not lossless audio. aptX HD / Adaptive / Lossless are not implemented; LHDC V3 / V4 / V5 headset endpoints remain unverified.
+
+During transport handoff, Bluetooth settings may report “Not Connected” while native Sound playback remains functional. Headset microphone, calls, AVRCP buttons and integrated battery reporting are not implemented. Connection automation currently targets the test machine's **Chinese Sequoia settings layout**; English documentation does not imply English System Settings automation support.
 
 ## Tested system and build
 
@@ -57,19 +78,9 @@ A GitHub Release is a download page, not a claim that these binaries are a loggi
 
 The system's reported core count is affected by topology drivers and spoofing; it is not treated as the Q1LR's original specification.
 
-## Wi-Fi features and limitations
+## Downloads, installation and configuration
 
-- Native Wi-Fi menu and 2.4/5 GHz scanning/connection paths; 6 GHz SAE is experimental.
-- HE 80/160 MHz negotiation; **no claim of 320 MHz support**. PHY rate is not download throughput.
-- One hardware check each passed for initial fixed private address connection, disconnect/reconnect, and returning to the factory address when private addressing was disabled.
-- Initial connection with a new rotating private address passed: macOS reported rotating mode, Mac/AP addresses agreed, authentication and DHCP succeeded, and a short ping test passed.
-- macOS generates addresses and controls the rotation schedule. The driver serializes address changes, clears authentication state from the old identity, and rejects stale completion events.
-- **The next scheduled address rotation, sleep/wake, cross-hardware compatibility and long-term stability remain unverified.**
-- **Performance and stability under sustained simultaneous upload/download remain unresolved.** Short ping tests do not establish load-test success.
-
-The implementation uses OpenBSD qwx/net80211 with a macOS compatibility layer, a separate Airport frontend for the system menu, and a user-space SAE authentication service.
-
-## Downloads and OpenCore
+### Wi-Fi and OpenCore
 
 [Wi-Fi v0.8.0 release](https://github.com/kaoyuyiqiba/NFA765-macOS/releases/tag/v0.8.0):
 
@@ -82,7 +93,28 @@ The audio extension is in [`addons/nfa765-audio`](addons/nfa765-audio/README.en.
 
 [OpenCore documentation, Chinese](OpenCore/README.md) describes sanitization and deployment requirements; see the [component inventory](OpenCore/组件清单.json). The reference removes machine identities, old backups and other OS boot files, retaining the recorded enabled-component state. It is machine-specific, not a universal EFI or a substitute for a complete personal recovery backup. Other machines must generate their own SMBIOS identities and adapt USB, ACPI, CPU, GPU and device paths.
 
-## Wi-Fi build and checks
+### Bluetooth and aptX / LHDC
+
+The [audio module source and installation guide](addons/nfa765-audio/README.en.md) covers first-time aptX setup, the LHDC upgrade and permissions. The Wi-Fi v0.8.0 assets do not include an LHDC installer.
+
+After installing the automatic service, check the actual codec and default output:
+
+```sh
+/usr/bin/python3 '/Library/Application Support/NFA765 aptX/auto-service.py' status
+```
+
+Run only one of these commands to select the automatic connection preference. The tool stops the old session before starting the chosen codec:
+
+```sh
+/usr/bin/python3 '/Library/Application Support/NFA765 aptX/select-codec.py' aptx
+/usr/bin/python3 '/Library/Application Support/NFA765 aptX/select-codec.py' lhdc
+```
+
+Installing audio adds a separate HAL and user-space service. Preserve the authorized launcher's signature during upgrades. See the [audio guide](addons/nfa765-audio/README.en.md) for prerequisites, initial permissions and build steps.
+
+## Build and checks
+
+### Wi-Fi
 
 Requires Intel macOS, Xcode Command Line Tools and a matching Kernel SDK. From the repository root:
 
@@ -107,6 +139,10 @@ python3 scripts/build-sae.py
 ```
 
 Recorded checks: **3,944 compatibility checks** and **991 authentication checks**, with zero failures; native regression, signing, kernel symbol provider and ABI checks passed. These tests exercise production functions with simulated hardware boundaries and do not establish long-term hardware stability. Back up the complete EFI before deployment and reboot manually to apply driver changes. Do not hot-unload the kernel drivers while networking is active. `network/distribution/` retains historical documents; this README and the current release notes take precedence.
+
+### Bluetooth audio
+
+[Audio build and tests](addons/nfa765-audio/README.en.md) cover protocol fragmentation and sequence wrap, HAL lifecycle/volume/mute/PCM/clock, and six automatic-service checks. Protocol and music encode/decode passed ASan / UBSan. Upstream CTest was **41/43 passing**; the white-noise diagnostic measured **16.38 dB SNR**, below its provisional 18 dB target. Consult the [full validation records](addons/nfa765-audio/research/lhdc/validation.json); short listening tests do not establish stability or quality for all input signals.
 
 ## Licenses
 
