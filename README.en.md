@@ -8,7 +8,7 @@ Experimental macOS wireless support for **Qualcomm NFA765 / WCN6855**, bringing 
 
 | Feature | Version / format | Support and entry point |
 | --- | --- | --- |
-| Wi-Fi networking | **0.8.0** | Native menu, 2.4/5 GHz, experimental 6 GHz SAE, HE 80/160 MHz; [driver downloads](https://github.com/kaoyuyiqiba/NFA765-macOS/releases/tag/v0.8.0) |
+| Wi-Fi networking | **0.8.0** | Native menu, 2.4/5 GHz, experimental 6 GHz SAE, HE 80/160 MHz; [combined package](https://github.com/kaoyuyiqiba/NFA765-macOS/releases/tag/v0.8.0-unified) |
 | Bluetooth pairing and connection | Historical audio-development baseline **0.5** | Native macOS Bluetooth settings; OC separately records Nfa765Bluetooth **0.1.0**, a different version reference |
 | Classic aptX audio | Extension **0.2.0 experimental**; 44.1 kHz stereo, 352.8 kbps | Native Sound output, volume and mute; [installation and automatic connection](addons/nfa765-audio/README.en.md) |
 | LHDC V2 audio | Same extension **0.2.0 experimental**; 44.1 kHz / 24-bit, target 400 kbps variable bitrate | Tested with IE 80S BT; [validation and aptX fallback](addons/nfa765-audio/README.en.md) |
@@ -82,20 +82,20 @@ The system's reported core count is affected by topology drivers and spoofing; i
 
 ### Wi-Fi and OpenCore
 
-[Wi-Fi v0.8.0 release](https://github.com/kaoyuyiqiba/NFA765-macOS/releases/tag/v0.8.0):
+[Combined Wi-Fi + Bluetooth + OC prerelease](https://github.com/kaoyuyiqiba/NFA765-macOS/releases/tag/v0.8.0-unified):
 
-- `NFA765-0.8.0-macOS15.8.1-24H32-DEBUG.zip`: both Wi-Fi drivers, firmware, tools, SAE service and Chinese instructions.
-- `NFA765-0.8.0-Symbols.zip`: corresponding dSYM files.
-- `OpenCore-1.0.8-Q1LR-MI50-NFA765-Sanitized.zip`: sanitized OC configuration from the test machine.
-- `SHA256SUMS.txt`: asset checksums. Source is available through GitHub's source download or a clone.
+- `NFA765-0.8.0-WiFi-Bluetooth-OC-macOS15.8.1.zip`: both Wi-Fi drivers and SAE, Bluetooth components and preference script, aptX/LHDC audio, sanitized OC, complete source and Chinese/English instructions.
+- `NFA765-0.8.0-Symbols.zip`: dSYM files matching the Wi-Fi drivers.
+- `SHA256SUMS.txt`: asset checksums; per-file hashes are also included inside the package.
+- [Bilingual combined-release notes](发布说明-0.8.0-unified.md): component versions, deployment and validation limits.
 
-The audio extension is in [`addons/nfa765-audio`](addons/nfa765-audio/README.en.md); the Wi-Fi release assets above are not an LHDC installer.
+The audio source is in [`addons/nfa765-audio`](addons/nfa765-audio/README.en.md); the combined download includes its prebuilt installation files under `Audio/`.
 
 [OpenCore documentation, Chinese](OpenCore/README.md) describes sanitization and deployment requirements; see the [component inventory](OpenCore/组件清单.json). The reference removes machine identities, old backups and other OS boot files, retaining the recorded enabled-component state. It is machine-specific, not a universal EFI or a substitute for a complete personal recovery backup. Other machines must generate their own SMBIOS identities and adapt USB, ACPI, CPU, GPU and device paths.
 
 ### Bluetooth and aptX / LHDC
 
-The [audio module source and installation guide](addons/nfa765-audio/README.en.md) covers first-time aptX setup, the LHDC upgrade and permissions. The Wi-Fi v0.8.0 assets do not include an LHDC installer.
+The [audio module source and installation guide](addons/nfa765-audio/README.en.md) covers first-time aptX setup, the LHDC upgrade and permissions. The combined package includes audio source and prebuilt installation files.
 
 After installing the automatic service, check the actual codec and default output:
 
@@ -146,6 +146,6 @@ Recorded checks: **3,944 compatibility checks** and **991 authentication checks*
 
 ## Licenses
 
-See [NOTICE](network/NOTICE.md), [upstream notices](network/NOTICE.upstream.md) and individual file copyrights. Wi-Fi macOS bridge/frontend changes are GPL-2.0-only; OpenBSD code, SAE dependencies and firmware retain their own licenses. Windows drivers and firmware extracted from proprietary Windows drivers are not included.
+See [NOTICE](network/NOTICE.md), [upstream notices](network/NOTICE.upstream.md) and individual file copyrights. Wi-Fi macOS bridge/frontend changes are GPL-2.0-only; OpenBSD code, SAE dependencies and firmware retain their own licenses. Windows `.sys` drivers are not included. Wi-Fi firmware retains its original provenance. The Bluetooth loader embeds original DFU resources from the user-supplied Windows package; see [Bluetooth source provenance and hashes](bluetooth/reference/SOURCES.md). These resources are not represented as open-source Linux firmware.
 
 The audio module has separate [third-party notices](addons/nfa765-audio/THIRD_PARTY_NOTICES.md): the LHDC encoder is GPL-3.0 and libfreeaptx is LGPL-2.1-or-later. OC components retain their upstream metadata and available licenses; publication here does not relicense them.
